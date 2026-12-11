@@ -288,6 +288,11 @@ class ChatCompletionRequestMessageContentPartImage(TypedDict):
     image_url: Union[str, ChatCompletionRequestMessageContentPartImageImageUrl]
 
 
+class ChatCompletionRequestMessageContentPartImageBytes(TypedDict):
+    type: Literal["image_bytes"]
+    image_bytes: bytes
+
+
 class ChatCompletionRequestMessageContentPartInputAudioData(TypedDict):
     data: str
     format: Literal["wav", "mp3"]
@@ -296,6 +301,12 @@ class ChatCompletionRequestMessageContentPartInputAudioData(TypedDict):
 class ChatCompletionRequestMessageContentPartAudio(TypedDict):
     type: Literal["input_audio"]
     input_audio: ChatCompletionRequestMessageContentPartInputAudioData
+
+
+class ChatCompletionRequestMessageContentPartAudioBytes(TypedDict):
+    type: Literal["audio_bytes"]
+    audio_bytes: bytes
+    format: NotRequired[Literal["wav", "mp3", "flac"]]
 
 
 class ChatCompletionRequestMessageContentPartFileData(TypedDict):
@@ -314,11 +325,35 @@ class ChatCompletionRequestMessageContentPartRefusal(TypedDict):
     refusal: str
 
 
+class ChatCompletionRequestMessageContentPartVideoVideoUrl(TypedDict):
+    url: str
+
+
+class ChatCompletionRequestMessageContentPartVideo(TypedDict):
+    type: Literal["video"]
+    video: Union[str, ChatCompletionRequestMessageContentPartVideoVideoUrl]
+
+
+class ChatCompletionRequestMessageContentPartVideoUrl(TypedDict):
+    type: Literal["video_url"]
+    video_url: Union[str, ChatCompletionRequestMessageContentPartVideoVideoUrl]
+
+
+class ChatCompletionRequestMessageContentPartVideoBytes(TypedDict):
+    type: Literal["video_bytes"]
+    video_bytes: bytes
+
+
 ChatCompletionRequestMessageContentPart = Union[
     ChatCompletionRequestMessageContentPartText,
     ChatCompletionRequestMessageContentPartImage,
+    ChatCompletionRequestMessageContentPartImageBytes,
     ChatCompletionRequestMessageContentPartAudio,
+    ChatCompletionRequestMessageContentPartAudioBytes,
     ChatCompletionRequestMessageContentPartFile,
+    ChatCompletionRequestMessageContentPartVideo,
+    ChatCompletionRequestMessageContentPartVideoUrl,
+    ChatCompletionRequestMessageContentPartVideoBytes
 ]
 
 
