@@ -698,16 +698,20 @@ class MTMDBaseHandler:
             if chunks is not None:
                 cleanup.callback(self._mtmd_cpp.mtmd_input_chunks_free, chunks)
 
-    def load_media(self, media_url: str, media_type: str) -> bytes:
+    def load_media(self, media_source: Union[str, bytes], media_type: str) -> bytes:
         """
         Unified dispatcher for loading media payloads.
         Routes the URL/URI to the specific image, audio, or video processor based on the media_type.
         """
         if media_type == "image":
-            return self._load_image(media_url)
+            return self._load_image(media_source)
 
         elif media_type == "audio":
-            audio_bytes = self._load_bytes(media_url, timeout=15, kind="audio")
+            audio_bytes = (
+                media_source
+                if isinstance(media_source, bytes)
+                else self._load_bytes(media_source, timeout=15, kind="audio")
+            )
             try:
                 self.detect_audio_format(audio_bytes)
             except ValueError as e:
@@ -715,7 +719,14 @@ class MTMDBaseHandler:
             return audio_bytes
 
         elif media_type == "video":
-            return self._load_bytes(media_url, timeout=30, kind="video")
+            video_bytes = (
+                media_source
+                if isinstance(media_source, bytes)
+                else self._load_bytes(media_source, timeout=30, kind="video")
+            )
+            if not video_bytes:
+                raise ValueError(f"{self.log_prefix}(load_media): Empty video data received")
+            return video_bytes
 
         else:
             raise ValueError(f"{self.log_prefix}(load_media): Unknown media type '{media_type}'")
@@ -803,7 +814,7 @@ class MTMDBaseHandler:
         return media_bytes
 
     @classmethod
-    def _load_image(cls, image_url: str) -> bytes:
+    def _load_image(cls, image_source: Union[str, bytes]) -> bytes:
         """
         Load an image from either a URL or a data URI and return it as JPEG bytes.
 
@@ -816,12 +827,15 @@ class MTMDBaseHandler:
         Returns:
             JPEG-encoded bytes (quality=95) in RGB mode, suitable for most vision models.
         """
-        # 1. Load image bytes from image_url
-        image_bytes = cls._load_bytes(
-            image_url,
-            timeout=15,
-            kind="image",
-        )
+        # 1. Load image bytes from image_source or if its bytes use it directly
+        if isinstance(image_source, bytes):
+            image_bytes = image_source
+        else:
+            image_bytes = cls._load_bytes(
+                image_source,
+                timeout=15,
+                kind="image",
+            )
 
         # 2. Check if image_bytes is empty.
         if not image_bytes:
@@ -1854,7 +1868,34 @@ class MTMDChatHandler(MTMDBaseHandler):
             url = self._get_media_url(part, (kind, kind + "_url"), kind)
         if not url:
             raise ValueError(f"{self.log_prefix}: missing {kind} url/data.")
-        return {"type": kind, "url": url}
+
+        item: Dict[str, Any] = {
+            "type": kind,
+            "url": url
+        }
+
+        if "_mtmd_bytes" in part:
+            media_bytes = part["_mtmd_bytes"]
+
+            if not isinstance(media_bytes, bytes):
+                raise TypeError(f"{self.log_prefix}: Binary media payload must be bytes.")
+
+            if not media_bytes:
+                raise ValueError(f"{self.log_prefix}: Empty {kind} bytes.")
+
+            if kind == "audio":
+                detected_format = self.detect_audio_format(media_bytes)
+                expected_format = part.get("_mtmd_audio_format")
+
+                if (
+                    expected_format is not None
+                    and expected_format != detected_format
+                ):
+                    raise ValueError(f"{self.log_prefix}: Audio format mismatch: "
+                                     f"expected {expected_format}, detected: {detected_format}")
+
+            item["bytes"] = media_bytes
+        return item
 
     # ASR string templates need the source parts even when a subclass rewrites the returned URLs.
     _media_part_sources: ContextVar = ContextVar("mtmd_media_part_sources", default=None)
@@ -1896,6 +1937,84 @@ class MTMDChatHandler(MTMDBaseHandler):
                     print(f"{self.log_prefix}: ignored unknown content type '{part.get('type', '')}'.",
                           file=sys.stderr)
         return media_items
+
+    @staticmethod
+    def _normalize_binary_media_messages(messages):
+        binary_types = {
+            "image_bytes": (
+                "image_bytes",
+                "image_url",
+                "image_url"
+            ),
+            "audio_bytes": (
+                "audio_bytes",
+                "audio_url",
+                "audio_url"
+            ),
+            "video_bytes": (
+                "video_bytes",
+                "video_url",
+                "video_url"
+            )
+        }
+
+        prepared_messages = []
+
+        for message in messages:
+            content = message.get("content")
+
+            if not isinstance(content, list):
+                prepared_messages.append(message)
+                continue
+
+            prepared_content = []
+            changed = False
+
+            for part in content:
+                if not isinstance(part, dict):
+                    prepared_content.append(part)
+                    continue
+
+                part_type = part.get("type")
+                binary_spec = binary_types.get(part_type)
+
+                if binary_spec is None:
+                    prepared_content.append(part)
+                    continue
+
+                payload_key, template_type, template_key = binary_spec
+                payload = part.get(payload_key)
+
+                if not isinstance(payload, bytes):
+                    raise TypeError(f"{part_type} must contain bytes in '{payload_key}'.")
+
+                if not payload:
+                    raise ValueError(f"{part_type} cannot contain empty bytes.")
+
+                placeholder = f"__MTMD_BINARY_{os.urandom(16).hex()}__"
+
+                normalized_part = dict(part)
+
+                normalized_part.pop(payload_key)
+                normalized_part["type"] = template_type
+                normalized_part[template_key] = placeholder
+
+                normalized_part["_mtmd_bytes"] = payload
+
+                if part_type == "audio_bytes" and "format" in part:
+                    normalized_part["_mtmd_audio_format"] = part["format"]
+
+                prepared_content.append(normalized_part)
+                changed = True
+
+            if changed:
+                prepared_message = dict(message)
+                prepared_message["content"] = prepared_content
+                prepared_messages.append(prepared_message)
+            else:
+                prepared_messages.append(message)
+
+        return prepared_messages
 
     def _prepare_media_messages(self, messages, *, llama=None, flatten=False):
         """Collect media through the subclass hook and prepare string content when needed."""
@@ -2337,7 +2456,15 @@ class MTMDChatHandler(MTMDBaseHandler):
                 def _create_bitmap_func(idx: int, item: dict):
                     """Decode one media item and return its bitmap with the original input index."""
                     # Each task loads and decodes one media item independently.
-                    media_bytes = self.load_media(item["url"], item["type"])
+                    media_source = (
+                        item["bytes"]
+                        if "bytes" in item
+                        else item["url"]
+                    )
+                    media_bytes = self.load_media(
+                        media_source,
+                        item["type"]
+                    )
                     bitmap, video_ctx = self._create_bitmap_from_bytes(media_bytes)
                     # Register ownership here: the caller may never reach this future's result.
                     with cleanup_lock:
@@ -3097,6 +3224,7 @@ class GenericMTMDChatHandler(MTMDChatHandler):
         flatten = self._uses_qwen3_asr_output and (
             "message.content +" in chat_format or "message['content'] +" in chat_format
         )
+        messages = self._normalize_binary_media_messages(messages)
         prepared, media_items = super()._prepare_media_messages(messages, flatten=flatten)
         if flatten and _QWEN3_ASR_TEXT_SEPARATOR not in chat_format:
             # Older ASR templates need the language header folded back into assistant history.
