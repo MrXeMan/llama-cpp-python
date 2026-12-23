@@ -99,6 +99,14 @@ class LlamaChatCompletionHandler(Protocol):
         present_penalty: float = 0.0,
         frequency_penalty: float = 0.0,
         repeat_penalty: float = 1.1,
+        penalty_last_n: int = 64,
+        dynatemp_range: float = 0.0,
+        dynatemp_exponent: float = 1.0,
+        min_keep: int = 0,
+        grammar_lazy: bool = False,
+        active_loras: Optional[List[Dict[str, Union[str, float]]]] = None,
+        control_vector: Optional[Dict[str, Any]] = None,
+        add_generation_prompt: bool = True,
         model: Optional[str] = None,
         logit_bias: Optional[Dict[str, float]] = None,
         # llama.cpp parameters
@@ -784,6 +792,35 @@ def _convert_completion_to_chat_function(
         return _stream_response_to_function_stream(chunks)
 
 
+def _chat_completion_options(kwargs: Dict[str, Any]) -> Dict[str, Any]:
+    """Forward completion options only. Keep template and handler options local."""
+    keys = (
+        "penalty_last_n", "dynatemp_range", "dynatemp_exponent", "min_keep",
+        "grammar_lazy", "active_loras", "control_vector",
+        # Older tool handlers receive these through **kwargs as well.
+        "seed", "logit_bias", "reasoning_budget", "reasoning_start", "reasoning_end",
+        "reasoning_budget_message", "reasoning_start_in_prompt", "reasoning_start_max_tokens",
+    )
+    options = {key: kwargs[key] for key in keys if key in kwargs}
+    if kwargs.get("logprobs"):
+        options["logprobs"] = kwargs.get("top_logprobs")
+    return options
+
+
+def _split_assistant_prefill(messages, enabled: bool, verbose: bool):
+    """Render history without the unfinished assistant turn, then append its text."""
+    if not enabled:
+        return messages, ""
+    if not messages or messages[-1].get("role") != "assistant":
+        if verbose:
+            print("Ignoring assistant_prefill without a final assistant message.", file=sys.stderr)
+        return messages, ""
+    content = messages[-1].get("content") or ""
+    if not isinstance(content, str):
+        raise TypeError("assistant_prefill requires a text assistant message")
+    return messages[:-1], content
+
+
 def chat_formatter_to_chat_completion_handler(
     chat_formatter: ChatFormatter,
 ) -> LlamaChatCompletionHandler:
@@ -848,29 +885,19 @@ def chat_formatter_to_chat_completion_handler(
         Iterator[llama_types.CreateChatCompletionStreamResponse],
     ]:
 
-        # JIT Interception for Assistant Prefill (Continue Generation)
-        partial_assistant_text = ""
-        if assistant_prefill:
-            if not messages:
-                if llama.verbose:
-                    print("Llama.create_chat_completion: Warning! 'assistant_prefill=True' but messages list is empty. Ignoring prefill.", file=sys.stderr)
-            elif messages[-1].get("role") != "assistant":
-                if llama.verbose:
-                    print(f"Llama.create_chat_completion: Warning! 'assistant_prefill=True' but last message role is '{messages[-1].get('role')}'. Expected 'assistant'. Ignoring prefill.", file=sys.stderr)
-            else:
-                # Safe to prefill: pop the last message without mutating the user's original list
-                messages = messages.copy()
-                partial_message = messages.pop()
-                partial_assistant_text = partial_message.get("content", "") or ""
-                if not partial_assistant_text and llama.verbose:
-                    print("Llama.create_chat_completion: Warning! 'assistant_prefill=True' but the assistant message has no content.", file=sys.stderr)
-
+        messages, partial_assistant_text = _split_assistant_prefill(
+            messages, assistant_prefill, llama.verbose
+        )
+        prompt_options = {}
+        if "add_generation_prompt" in kwargs:
+            prompt_options["add_generation_prompt"] = kwargs["add_generation_prompt"]
         result = chat_formatter(
             messages=messages,
             functions=functions,
             function_call=function_call,
             tools=tools,
             tool_choice=tool_choice,
+            **prompt_options,
         )
 
         # Seamlessly append the partial assistant text to the standard generated Jinja template
@@ -892,9 +919,7 @@ def chat_formatter_to_chat_completion_handler(
             stopping_criteria = result.stopping_criteria
 
         if response_format is not None and response_format["type"] == "json_object":
-            grammar = _grammar_for_response_format(
-                response_format, verbose=llama.verbose
-            )
+            grammar = _grammar_for_response_format(response_format)
 
         # Convert legacy functions to tools
         if functions is not None:
@@ -933,17 +958,14 @@ def chat_formatter_to_chat_completion_handler(
             schema = _tool_parameter_schema(tool["function"])
             try:
                 # create grammar from json schema
-                grammar = llama_grammar.LlamaGrammar.from_json_schema(
-                    json.dumps(schema), verbose=llama.verbose
-                )
+                grammar = llama_grammar.LlamaGrammar.from_json_schema(json.dumps(schema))
             except Exception as e:
                 if llama.verbose:
                     print(str(e), file=sys.stderr)
-                grammar = llama_grammar.LlamaGrammar.from_string(
-                    llama_grammar.JSON_GBNF, verbose=llama.verbose
-                )
+                grammar = _grammar_for_json()
 
         completion_or_chunks = llama.create_completion(
+            **_chat_completion_options(kwargs),
             prompt=prompt,
             temperature=temperature,
             top_p=top_p,
@@ -1009,7 +1031,9 @@ def hf_autotokenizer_to_chat_formatter(
         **kwargs: Any,
     ) -> ChatFormatterResponse:
         tokenizer.use_default_system_prompt = False  # type: ignore
-        prompt: str = tokenizer.apply_chat_template(messages, tokenize=False)  # type: ignore
+        prompt: str = tokenizer.apply_chat_template(
+            messages, tokenize=False, add_generation_prompt=kwargs.get("add_generation_prompt", True)
+        )
         assert isinstance(prompt, str)
         # Return formatted prompt and eos token by default
         return ChatFormatterResponse(
@@ -1055,7 +1079,7 @@ def hf_tokenizer_config_to_chat_formatter(
     ) -> ChatFormatterResponse:
         # TODO: veryify this is correct
         # Add a blank assistant message to the end of the messages to prompt the model to generate a response
-        if add_generation_prompt:
+        if kwargs.get("add_generation_prompt", add_generation_prompt):
             messages = [
                 *messages,
                 llama_types.ChatCompletionRequestAssistantMessage(
@@ -1120,8 +1144,10 @@ def _get_system_message(
 def _map_roles(
     messages: List[llama_types.ChatCompletionRequestMessage],
     role_map: Dict[str, str],
+    *,
+    add_generation_prompt: bool = False,
 ) -> List[Tuple[str, Optional[str]]]:
-    """Map the message roles."""
+    """Map message roles and optionally start an empty assistant turn."""
     output: List[Tuple[str, Optional[str]]] = []
     for message in messages:
         role = message["role"]
@@ -1130,6 +1156,8 @@ def _map_roles(
                 message["content"] if isinstance(message["content"], str) else None
             )
             output.append((role_map[role], content))
+    if add_generation_prompt:
+        output.append((role_map["assistant"], None))
     return output
 
 
@@ -1231,10 +1259,8 @@ def _format_chatglm3(
     return ret
 
 
-def _grammar_for_json(verbose: bool = False):
-    return llama_grammar.LlamaGrammar.from_string(
-        llama_grammar.JSON_GBNF, verbose=verbose
-    )
+def _grammar_for_json():
+    return llama_grammar.LlamaGrammar.from_string(llama_grammar.JSON_GBNF)
 
 
 def _tool_parameter_schema(function):
@@ -1245,30 +1271,29 @@ def _tool_parameter_schema(function):
 
 
 def _grammar_for_json_schema(
-    schema: str, verbose: bool = False, fallback_to_json: bool = True
+    schema: str, *, fallback_to_json: bool = True
 ):
     try:
-        return llama_grammar.LlamaGrammar.from_json_schema(schema, verbose=verbose)
+        return llama_grammar.LlamaGrammar.from_json_schema(schema)
     except Exception as e:
         if fallback_to_json:
-            return _grammar_for_json(verbose=verbose)
+            return _grammar_for_json()
         else:
             raise e
 
 
 def _grammar_for_response_format(
     response_format: llama_types.ChatCompletionRequestResponseFormat,
-    verbose: bool = False,
 ):
     if response_format["type"] != "json_object":
         return None
 
     if "schema" in response_format:
         return _grammar_for_json_schema(
-            json.dumps(response_format["schema"] or {"type": "object"}), verbose=verbose
+            json.dumps(response_format["schema"] or {"type": "object"})
         )
     else:
-        return _grammar_for_json(verbose=verbose)
+        return _grammar_for_json()
 
 
 ### Chat Formats ###
@@ -1315,8 +1340,7 @@ def format_llama3(
         assistant="<|start_header_id|>assistant<|end_header_id|>\n\n",
     )
     _sep = "<|eot_id|>"
-    _messages = _map_roles(messages, _roles)
-    _messages.append((_roles["assistant"], None))
+    _messages = _map_roles(messages, _roles, add_generation_prompt=kwargs.get("add_generation_prompt", True))
     _prompt = _format_no_colon_single("", _messages, _sep)
     return ChatFormatterResponse(prompt=_prompt, stop=_sep)
 
@@ -1334,8 +1358,7 @@ def format_llama4(
         assistant="<|header_start|>assistant<|header_end|>\n\n",
     )
     _sep = "<|eot|>"
-    _messages = _map_roles(messages, _roles)
-    _messages.append((_roles["assistant"], None))
+    _messages = _map_roles(messages, _roles, add_generation_prompt=kwargs.get("add_generation_prompt", True))
     _prompt = _format_no_colon_single("", _messages, _sep)
     return ChatFormatterResponse(prompt=_prompt, stop=_sep)
 
@@ -1363,8 +1386,7 @@ def format_qwen(
     system_message = _get_system_message(messages) or "You are a helpful assistant."
     system_template = "<|im_start|>system\n{system_message}"
     system_message = system_template.format(system_message=system_message)
-    _messages = _map_roles(messages, _roles)
-    _messages.append((_roles["assistant"], None))
+    _messages = _map_roles(messages, _roles, add_generation_prompt=kwargs.get("add_generation_prompt", True))
     _sep = "<|im_end|>"
     _prompt = _format_chatml(system_message, _messages, _sep)
     _sep2 = "<|endoftext|>"
@@ -1381,8 +1403,7 @@ def format(
     _sep = " "
     _sep2 = "</s>"
     system_message = _system_message
-    _messages = _map_roles(messages, _roles)
-    _messages.append((_roles["assistant"], None))
+    _messages = _map_roles(messages, _roles, add_generation_prompt=kwargs.get("add_generation_prompt", True))
     _prompt = _format_add_colon_two(system_message, _messages, _sep, _sep2)
     return ChatFormatterResponse(prompt=_prompt)
 
@@ -1397,8 +1418,7 @@ def format_oasst_llama(
     _sep = "</s>"
     system_message = _get_system_message(messages)
     system_message = _system_template.format(system_message=system_message)
-    _messages = _map_roles(messages, _roles)
-    _messages.append((_roles["assistant"], None))
+    _messages = _map_roles(messages, _roles, add_generation_prompt=kwargs.get("add_generation_prompt", True))
     _prompt = _format_no_colon_single(system_message, _messages, _sep)
     return ChatFormatterResponse(prompt=_prompt)
 
@@ -1413,8 +1433,7 @@ def format_baichuan2(
     _sep = ""
     system_message = _get_system_message(messages)
     system_message = _system_template.format(system_message=system_message)
-    _messages = _map_roles(messages, _roles)
-    _messages.append((_roles["assistant"], None))
+    _messages = _map_roles(messages, _roles, add_generation_prompt=kwargs.get("add_generation_prompt", True))
     _prompt = _format_no_colon_single(system_message, _messages, _sep)
     return ChatFormatterResponse(prompt=_prompt)
 
@@ -1429,8 +1448,7 @@ def format_baichuan(
     _sep = ""
     system_message = _get_system_message(messages)
     system_message = _system_template.format(system_message=system_message)
-    _messages = _map_roles(messages, _roles)
-    _messages.append((_roles["assistant"], None))
+    _messages = _map_roles(messages, _roles, add_generation_prompt=kwargs.get("add_generation_prompt", True))
     _prompt = _format_no_colon_single(system_message, _messages, _sep)
     return ChatFormatterResponse(prompt=_prompt)
 
@@ -1451,8 +1469,7 @@ You are trained by OpenBuddy team, (https://openbuddy.ai, https://github.com/Ope
     _roles = dict(user="User", assistant="Assistant")
     _sep = "\n"
     system_message = _system_message
-    _messages = _map_roles(messages, _roles)
-    _messages.append((_roles["assistant"], None))
+    _messages = _map_roles(messages, _roles, add_generation_prompt=kwargs.get("add_generation_prompt", True))
     _prompt = _format_add_colon_single(system_message, _messages, _sep)
     return ChatFormatterResponse(prompt=_prompt)
 
@@ -1467,8 +1484,7 @@ def format_redpajama_incite(
     _sep = "\n"
     _stop = "<human>"
     system_message = _system_message
-    _messages = _map_roles(messages, _roles)
-    _messages.append((_roles["assistant"], None))
+    _messages = _map_roles(messages, _roles, add_generation_prompt=kwargs.get("add_generation_prompt", True))
     _prompt = _format_add_colon_single(system_message, _messages, _sep)
     return ChatFormatterResponse(prompt=_prompt, stop=_stop)
 
@@ -1489,8 +1505,7 @@ def format_snoozy(
     _sep = "\n"
     _stop = "###"
     system_message = _system_message
-    _messages = _map_roles(messages, _roles)
-    _messages.append((_roles["assistant"], None))
+    _messages = _map_roles(messages, _roles, add_generation_prompt=kwargs.get("add_generation_prompt", True))
     _prompt = _format_add_colon_single(system_message, _messages, _sep)
     return ChatFormatterResponse(prompt=_prompt, stop=_stop)
 
@@ -1503,8 +1518,7 @@ def format_phind(
     _roles = dict(user="### User Message", assistant="### Assistant")
     _sep = "\n\n"
     _system_message = "### System Prompt\nYou are an intelligent programming assistant."
-    _messages = _map_roles(messages, _roles)
-    _messages.append((_roles["assistant"], None))
+    _messages = _map_roles(messages, _roles, add_generation_prompt=kwargs.get("add_generation_prompt", True))
     _prompt = _format_add_colon_single(_system_message, _messages, _sep)
     return ChatFormatterResponse(prompt=_prompt)
 
@@ -1517,8 +1531,7 @@ def format_intel(
     _roles = dict(user="### User:", assistant="### Assistant:")
     _sep = "\n"
     _system_message = "### System:\n{system_message}"
-    _messages = _map_roles(messages, _roles)
-    _messages.append((_roles["assistant"], None))
+    _messages = _map_roles(messages, _roles, add_generation_prompt=kwargs.get("add_generation_prompt", True))
     _prompt = _format_add_colon_single(_system_message, _messages, _sep)
     return ChatFormatterResponse(prompt=_prompt)
 
@@ -1545,7 +1558,8 @@ def format_open_orca(
     stop_str = "User"
     system_message = system_template.format(system_message=system_message)
     _messages = _map_roles(messages, dict(zip(roles, roles)))
-    _messages.append((roles[1], None))
+    if kwargs.get("add_generation_prompt", True):
+        _messages.append((roles[1], None))
     _prompt = _format_add_colon_space_single(system_message, _messages, sep)
     return ChatFormatterResponse(prompt=_prompt, stop=stop_str)
 
@@ -1560,8 +1574,7 @@ def format_mistrallite(
     system_template = """<|system|>{system_message}</s>"""
     system_message = _get_system_message(messages)
     system_message = system_template.format(system_message=system_message)
-    _messages = _map_roles(messages, _roles)
-    _messages.append((_roles["assistant"], None))
+    _messages = _map_roles(messages, _roles, add_generation_prompt=kwargs.get("add_generation_prompt", True))
     _prompt = _format_no_colon_single(system_message, _messages, _sep)
     return ChatFormatterResponse(prompt=_prompt)
 
@@ -1577,8 +1590,7 @@ def format_zephyr(
     system_message = system_template.format(system_message=system_message)
     _roles = dict(user="<|user|>\n", assistant="<|assistant|>\n")
     _sep = "</s>"
-    _messages = _map_roles(messages, _roles)
-    _messages.append((_roles["assistant"], None))
+    _messages = _map_roles(messages, _roles, add_generation_prompt=kwargs.get("add_generation_prompt", True))
     _prompt = _format_chatml(system_message, _messages, _sep)
     return ChatFormatterResponse(prompt=_prompt, stop=_sep)
 
@@ -1593,8 +1605,7 @@ def format_pygmalion(
     system_message = system_template.format(system_message=system_message)
     _roles = dict(user="<|user|>", assistant="<|model|>")
     _sep = "\n"
-    _messages = _map_roles(messages, _roles)
-    _messages.append((_roles["assistant"], None))
+    _messages = _map_roles(messages, _roles, add_generation_prompt=kwargs.get("add_generation_prompt", True))
     _prompt = _format_chatml(system_message, _messages, _sep)
     return ChatFormatterResponse(prompt=_prompt, stop=_sep)
 
@@ -1610,8 +1621,7 @@ def format_chatml(
     system_message = system_template.format(system_message=system_message)
     _roles = dict(user="<|im_start|>user", assistant="<|im_start|>assistant")
     _sep = "<|im_end|>"
-    _messages = _map_roles(messages, _roles)
-    _messages.append((_roles["assistant"], None))
+    _messages = _map_roles(messages, _roles, add_generation_prompt=kwargs.get("add_generation_prompt", True))
     _prompt = _format_chatml(system_message, _messages, _sep)
     return ChatFormatterResponse(prompt=_prompt, stop=_sep)
 
@@ -1648,8 +1658,7 @@ def format_chatglm3(
     system_message = system_template.format(system_message=system_message)
     _roles = dict(user="<|user|>", assistant="<|assistant|>")
     _sep = "</s>"
-    _messages = _map_roles(messages, _roles)
-    _messages.append((_roles["assistant"], None))
+    _messages = _map_roles(messages, _roles, add_generation_prompt=kwargs.get("add_generation_prompt", True))
     _prompt = _format_chatglm3(system_message, _messages, _sep)
     return ChatFormatterResponse(prompt=_prompt, stop=_sep)
 
@@ -1666,8 +1675,7 @@ def format_openchat(
         user="GPT4 Correct User: ", assistant="<|end_of_turn|>GPT4 Correct Assistant: "
     )
     _sep = "<|end_of_turn|>"
-    _messages = _map_roles(messages, _roles)
-    _messages.append((_roles["assistant"], None))
+    _messages = _map_roles(messages, _roles, add_generation_prompt=kwargs.get("add_generation_prompt", True))
     _prompt = _format_chatml(system_message, _messages, _sep)
     return ChatFormatterResponse(prompt=_prompt, stop=_sep)
 
@@ -1690,7 +1698,8 @@ def format_saiga(
         else:
             _prompt += f"<s>{role}\n"
     # Response template
-    _prompt += "<s>bot"
+    if kwargs.get("add_generation_prompt", True):
+        _prompt += "<s>bot"
     return ChatFormatterResponse(prompt=_prompt.strip())
 
 
@@ -1708,8 +1717,7 @@ def format_gemma(
         )
     _roles = dict(user="<start_of_turn>user\n", assistant="<start_of_turn>model\n")
     _sep = "<end_of_turn>\n"
-    _messages = _map_roles(messages, _roles)
-    _messages.append((_roles["assistant"], None))
+    _messages = _map_roles(messages, _roles, add_generation_prompt=kwargs.get("add_generation_prompt", True))
     _prompt = _format_no_colon_single(system_message="", messages=_messages, sep=_sep)
     return ChatFormatterResponse(prompt=_prompt, stop=_sep)
 
@@ -1756,6 +1764,7 @@ def functionary_chat_handler(
     grammar: Optional[llama_grammar.LlamaGrammar] = None,
     **kwargs,  # type: ignore
 ) -> Union[llama_types.ChatCompletion, Iterator[llama_types.ChatCompletionChunk]]:
+    completion_options = _chat_completion_options(kwargs)
     SYSTEM_MESSAGE = """A chat between a curious user and an artificial intelligence assistant. The assistant gives helpful, detailed, and polite answers to the user's questions. The assistant calls functions with appropriate input when necessary"""
 
     def generate_type_definition(
@@ -1941,6 +1950,7 @@ def functionary_chat_handler(
 
     if function_call is None and (functions is None or len(functions) == 0):
         completion_or_completion_chunks = llama.create_completion(
+            **completion_options,
             prompt=prompt + ":\n",
             temperature=temperature,
             top_p=top_p,
@@ -1978,6 +1988,7 @@ def functionary_chat_handler(
     ):
         stop = "\n"
         completion: llama_types.Completion = llama.create_completion(
+            **completion_options,
             prompt=prompt, stop=stop, stream=False
         )  # type: ignore
         completion_text = completion["choices"][0]["text"]
@@ -2008,10 +2019,7 @@ def functionary_chat_handler(
                 grammar_text = llama_grammar.json_schema_to_gbnf(
                     json.dumps(function_body)
                 )
-                grammar = llama_grammar.LlamaGrammar.from_string(
-                    llama_grammar.json_schema_to_gbnf(json.dumps(function_body)),
-                    verbose=llama.verbose,
-                )
+                grammar = llama_grammar.LlamaGrammar.from_string(grammar_text)
                 print(grammar_text)
         except Exception as e:
             if llama.verbose:
@@ -2020,17 +2028,13 @@ def functionary_chat_handler(
                 )
                 print(e)
             with suppress_stdout_stderr(disable=llama.verbose):
-                grammar = llama_grammar.LlamaGrammar.from_string(
-                    llama_grammar.JSON_GBNF,
-                    verbose=llama.verbose,
-                )
+                grammar = _grammar_for_json()
     else:
         with suppress_stdout_stderr(disable=llama.verbose):
-            grammar = llama_grammar.LlamaGrammar.from_string(
-                llama_grammar.JSON_GBNF, verbose=llama.verbose
-            )
+            grammar = _grammar_for_json()
 
     completion: llama_types.Completion = llama.create_completion(
+        **completion_options,
         prompt=new_prompt,
         stop=["user:", "</s>"],
         stream=False,
@@ -2145,6 +2149,7 @@ def functionary_v1_v2_chat_handler(
     grammar: Optional[llama_grammar.LlamaGrammar] = None,
     **kwargs,  # type: ignore
 ) -> Union[llama_types.ChatCompletion, Iterator[llama_types.ChatCompletionChunk]]:
+    completion_options = _chat_completion_options(kwargs)
     SYSTEM_MESSAGE = """A chat between a curious user and an artificial intelligence assistant. The assistant gives helpful, detailed, and polite answers to the user's questions. The assistant calls functions with appropriate input when necessary"""
 
     tokenizer = llama.tokenizer_
@@ -2340,6 +2345,7 @@ def functionary_v1_v2_chat_handler(
             prompt += "all\n<|content|>"
 
         completion_or_completion_chunks = llama.create_completion(
+            **completion_options,
             prompt=prompt,
             temperature=temperature,
             top_p=top_p,
@@ -2392,9 +2398,7 @@ def functionary_v1_v2_chat_handler(
                 grammar_text = llama_grammar.json_schema_to_gbnf(
                     json.dumps(function_body)
                 )
-                grammar = llama_grammar.LlamaGrammar.from_string(
-                    llama_grammar.json_schema_to_gbnf(json.dumps(function_body))
-                )
+                grammar = llama_grammar.LlamaGrammar.from_string(grammar_text)
                 print(grammar_text)
         except Exception as e:
             if llama.verbose:
@@ -2403,9 +2407,7 @@ def functionary_v1_v2_chat_handler(
                 )
                 print(e)
             with suppress_stdout_stderr(disable=llama.verbose):
-                grammar = llama_grammar.LlamaGrammar.from_string(
-                    llama_grammar.JSON_GBNF, verbose=llama.verbose
-                )
+                grammar = _grammar_for_json()
 
         return grammar
 
@@ -2413,6 +2415,7 @@ def functionary_v1_v2_chat_handler(
         completion = cast(
             llama_types.Completion,
             llama.create_completion(
+                **completion_options,
                 prompt=prompt,
                 temperature=temperature,
                 top_p=top_p,
@@ -3079,6 +3082,7 @@ def chatml_function_calling(
     llama_types.CreateChatCompletionResponse,
     Iterator[llama_types.CreateChatCompletionStreamResponse],
 ]:
+    completion_options = _chat_completion_options(kwargs)
     function_calling_template = (
         "{% for message in messages %}"
         "<|im_start|>{{ message.role }}\n"
@@ -3172,18 +3176,22 @@ def chatml_function_calling(
         or tools is None
         or len(tools) == 0
     ):
+        history, assistant_prefix = _split_assistant_prefill(
+            messages, kwargs.get("assistant_prefill", False), llama.verbose
+        )
         prompt = template_renderer.render(
-            messages=messages,
+            messages=history,
             tools=[],
             tool_calls=None,
-            add_generation_prompt=True,
-        )
+            add_generation_prompt=kwargs.get("add_generation_prompt", True),
+        ) + assistant_prefix
 
         if response_format is not None and response_format["type"] == "json_object":
             grammar = _grammar_for_response_format(response_format)
 
         return _convert_completion_to_chat(
             llama.create_completion(
+                **completion_options,
                 prompt=prompt,
                 temperature=temperature,
                 top_p=top_p,
@@ -3230,23 +3238,22 @@ def chatml_function_calling(
             messages=messages,
             tools=tools,
             tool_calls=True,
-            add_generation_prompt=True,
+            add_generation_prompt=kwargs.get("add_generation_prompt", True),
         )
         prompt += f"functions.{tool_name}:\n"
         try:
             grammar = llama_grammar.LlamaGrammar.from_json_schema(
-                json.dumps(_tool_parameter_schema(tool["function"])), verbose=llama.verbose
+                json.dumps(_tool_parameter_schema(tool["function"]))
             )
         except Exception as e:
-            grammar = llama_grammar.LlamaGrammar.from_string(
-                llama_grammar.JSON_GBNF, verbose=llama.verbose
-            )
+            grammar = _grammar_for_json()
             if llama.verbose:
                 print(
                     "Failed to parse function body as JSON schema, falling back to default grammar"
                 )
                 print(e)
         completion_or_chunks = llama.create_completion(
+            **completion_options,
             prompt=prompt,
             temperature=temperature,
             top_p=top_p,
@@ -3298,9 +3305,10 @@ def chatml_function_calling(
         messages=messages,
         tools=tools,
         tool_calls=True,
-        add_generation_prompt=True,
+        add_generation_prompt=kwargs.get("add_generation_prompt", True),
     )
     completion_or_chunks = llama.create_completion(
+        **completion_options,
         prompt=prompt,
         temperature=0,
         top_p=top_p,
@@ -3329,15 +3337,14 @@ def chatml_function_calling(
         use_infill=use_infill,
         model=model,
         logits_processor=logits_processor,
-        grammar=llama_grammar.LlamaGrammar.from_string(
-            initial_gbnf_tool_grammar, verbose=llama.verbose
-        ),
+        grammar=llama_grammar.LlamaGrammar.from_string(initial_gbnf_tool_grammar),
     )
     completion: llama_types.CreateCompletionResponse = completion_or_chunks  # type: ignore
     text = completion["choices"][0]["text"]
     if "message" in text:
         return _convert_completion_to_chat(
             llama.create_completion(
+                **completion_options,
                 prompt=prompt + "message:\n",
                 temperature=temperature,
                 top_p=top_p,
@@ -3367,9 +3374,7 @@ def chatml_function_calling(
                 use_infill=use_infill,
                 model=model,
                 logits_processor=logits_processor,
-                grammar=llama_grammar.LlamaGrammar.from_string(
-                    follow_up_gbnf_tool_grammar, verbose=llama.verbose
-                ),
+                grammar=llama_grammar.LlamaGrammar.from_string(follow_up_gbnf_tool_grammar),
             ),
             stream=stream,
         )
@@ -3384,18 +3389,17 @@ def chatml_function_calling(
             prompt += f"functions.{tool_name}:\n"
             try:
                 grammar = llama_grammar.LlamaGrammar.from_json_schema(
-                    json.dumps(_tool_parameter_schema(tool["function"])), verbose=llama.verbose
+                    json.dumps(_tool_parameter_schema(tool["function"]))
                 )
             except Exception as e:
-                grammar = llama_grammar.LlamaGrammar.from_string(
-                    llama_grammar.JSON_GBNF, verbose=llama.verbose
-                )
+                grammar = _grammar_for_json()
                 if llama.verbose:
                     print(
                         "Failed to parse function body as JSON schema, falling back to default grammar"
                     )
                     print(e)
             completion_or_chunks = llama.create_completion(
+                **completion_options,
                 prompt=prompt,
                 temperature=temperature,
                 top_p=top_p,
@@ -3435,6 +3439,7 @@ def chatml_function_calling(
             prompt += "\n"
 
             response = llama.create_completion(
+                **completion_options,
                 prompt=prompt,
                 temperature=temperature,
                 top_p=top_p,
@@ -3463,9 +3468,7 @@ def chatml_function_calling(
                 use_infill=use_infill,
                 model=model,
                 logits_processor=logits_processor,
-                grammar=llama_grammar.LlamaGrammar.from_string(
-                    follow_up_gbnf_tool_grammar, verbose=llama.verbose
-                ),
+                grammar=llama_grammar.LlamaGrammar.from_string(follow_up_gbnf_tool_grammar),
             )
             response = cast(llama_types.CreateCompletionResponse, response)
 

@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 import threading
 import struct
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from operator import attrgetter
 
 import pytest
@@ -49,7 +49,7 @@ def chat_prefill(make_handler, monkeypatch):
         [1, 2, -9, -9], [(2, 4, object(), 1, -9)], object(), []
     ))
     ctx = SimpleNamespace(
-        ctx=object(), memory_seq_rm=Mock(return_value=True),
+        ctx=object(), has_active_adapters=lambda: False, memory_seq_rm=Mock(return_value=True),
         memory_seq_add=Mock(), memory_can_shift=lambda: True,
         memory_clear=Mock(), synchronize=Mock(),
     )
@@ -72,7 +72,12 @@ def chat_prefill(make_handler, monkeypatch):
         output._obj.value = pos.value + 2
         return 0
 
+    def tokens(chunk, count):
+        count._obj.value = len(chunk)
+        return chunk
+
     backend = SimpleNamespace(
+        mtmd_input_chunk_get_tokens_text=tokens,
         mtmd_input_chunk_get_n_tokens=lambda chunk: 2,
         mtmd_input_chunk_get_n_pos=lambda chunk: 2,
         mtmd_helper_eval_chunk_single=Mock(side_effect=evaluate),
@@ -118,6 +123,10 @@ def test_full_chat_tokenization_keeps_special_tokens_across_turns(chat_tokenizer
     # Both calls describe a full chat, even when the decoder already holds history.
     assert observed == [(prompt.encode(), True, True, len(bitmaps)) for prompt in
                         (text, text + "\nassistant: hello\nuser: again")]
+    handler._mtmd_cpp.mtmd_tokenize.side_effect = [1, 2]
+    for hint in ("marker count mismatch", "audio is long enough"):
+        with pytest.raises(ValueError, match=hint):
+            handler._mtmd_tokenize(llm, text, bitmaps, chunks)
 
 
 @pytest.mark.parametrize("add_bos, add_eos", [(False, False), (True, False), (False, True), (True, True)])
@@ -427,6 +436,36 @@ def test_chat_prefill_success_hands_off_rebuilt_prompt(chat_prefill, mode, embed
             llm._ctx.memory_seq_rm.assert_called_once_with(0, 2, -1)
 
 
+def test_chat_media_prefill_and_generation_share_options(chat_prefill):
+    from llama_cpp import Llama
+
+    handler, llm, backend = chat_prefill
+    llm.chat_handler = handler
+    llm._require_model_operation = Mock()
+    llm._apply_eval_adapters = Mock()
+    llm.eval = Mock()
+    events = Mock()
+    events.attach_mock(llm._apply_eval_adapters, "adapters")
+    events.attach_mock(backend.mtmd_helper_eval_chunk_single, "image")
+    handler._process_mtmd_prompt.return_value = (
+        [-9, -9, 8], [(0, 2, object(), 1, -9), (2, 3, [8], 0, None)], object(), []
+    )
+    handler._is_text_chunk = lambda kind: kind == 0
+    options = dict(penalty_last_n=-1, dynatemp_range=0.25, dynatemp_exponent=1.5,
+                   min_keep=3, grammar_lazy=True, active_loras=[{"name": "a"}], control_vector={"data": [1.]})
+    messages = [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "prefix"}]
+    assert Llama.create_chat_completion(llm, messages=messages, assistant_prefill=True,
+                                        add_generation_prompt=False, **options) == "completed"
+    prompt = handler._process_mtmd_prompt.call_args.kwargs
+    assert prompt["assistant_prefix"] == "prefix" and not prompt["add_generation_prompt"]
+    assert prompt["messages"][-1]["role"] == "user" and len(messages) == 2
+    llm.reset.assert_called_once()
+    assert [c[0] for c in events.mock_calls][:2] == ["adapters", "image"]
+    llm._apply_eval_adapters.assert_called_once_with(options["active_loras"], options["control_vector"])
+    llm.eval.assert_called_once_with([8], active_loras=options["active_loras"], control_vector=options["control_vector"])
+    assert {k: llm.create_completion.call_args.kwargs[k] for k in options} == options
+
+
 @pytest.mark.parametrize("restore", [True, False])
 def test_media_checkpoint_restores_before_rewritten_assistant_suffix(chat_prefill, monkeypatch, restore):
     handler, llm, backend = chat_prefill
@@ -446,15 +485,10 @@ def test_media_checkpoint_restores_before_rewritten_assistant_suffix(chat_prefil
                              (4, 5, [8], 0, None)], object(), [],
     )
 
-    def tokens(chunk, count):
-        count._obj.value = len(chunk)
-        return chunk
-
     def evaluate(text):
         llm.input_ids[llm.n_tokens:llm.n_tokens + len(text)] = text
         llm.n_tokens += len(text)
 
-    backend.mtmd_input_chunk_get_tokens_text = tokens
     llm.eval = Mock(side_effect=evaluate)
     assert handler(llama=llm, messages=[]) == "completed"
     media_cache.find_best_checkpoint.assert_called_once_with([1, 2, -9, -9], seq_id=0)
@@ -735,12 +769,14 @@ def native_chunks(mtmd):
         mtmd.mtmd_input_chunks_free(chunks)
 
 
-VIDEO_DEFAULTS = dict(fps_target=4.0, ffmpeg_bin_dir=None, timestamp_interval_ms=5000, no_soundtrack=False, decoder=None)
+VIDEO_DEFAULTS = dict(fps_target=4.0, ffmpeg_bin_dir=None, timestamp_interval_ms=5000,
+                      no_soundtrack=False, decoder=None, no_pixel_aspect=False)
 
 
 @pytest.mark.parametrize("name, expected, free", [
     ("mtmd_helper_video_init_params", VIDEO_DEFAULTS, None),
-    ("mtmd_helper_init_opt", {"video_params." + key: value for key, value in VIDEO_DEFAULTS.items()}, None),
+    ("mtmd_helper_init_opt", {"audio_resample_sinc": False,
+                              **{"video_params." + key: value for key, value in VIDEO_DEFAULTS.items()}}, None),
     ("mtmd_audio_stream_params", dict(step_ms=320, prompt=None, n_prompt=0), "mtmd_audio_stream_free"),
     ("mtmd_gen_state_params", dict(seed=0xFFFFFFFF), "mtmd_gen_state_free"),
     ("mtmd_helper_gen_audio_inp", dict(stream=False, seq_id=0, prompt=None, prompt_len=0,
@@ -756,10 +792,12 @@ def test_mtmd_parameter_defaults(mtmd, name, expected, free):
         assert getattr(mtmd, name)._fields_ == [
             ("fps_target", ctypes.c_float), ("ffmpeg_bin_dir", ctypes.c_char_p),
             ("timestamp_interval_ms", ctypes.c_int64), ("no_soundtrack", ctypes.c_bool),
-            ("decoder", ctypes.POINTER(mtmd.mtmd_helper_video_decoder)),
+            ("decoder", ctypes.POINTER(mtmd.mtmd_helper_video_decoder)), ("no_pixel_aspect", ctypes.c_bool),
         ]
     elif name == "mtmd_helper_init_opt":
-        assert getattr(mtmd, name)._fields_ == [("video_params", mtmd.mtmd_helper_video_init_params)]
+        assert getattr(mtmd, name)._fields_ == [
+            ("video_params", mtmd.mtmd_helper_video_init_params), ("audio_resample_sinc", ctypes.c_bool),
+        ]
     params = default()
     for field, expected_value in expected.items():
         actual = attrgetter(field)(params)
@@ -831,7 +869,7 @@ def test_mtmd_custom_video_decoder_failure_cleanup(mtmd, failure):
     assert ctypes.cast(address, ctypes.POINTER(ctypes.c_float))[:2] == [0.25, -0.25]
 
 
-@pytest.mark.parametrize("kind", ["image", "audio", "video", "unknown"])
+@pytest.mark.parametrize("kind", ["JPEG", "PNG", "GIF", "BMP", "audio", "video", "unknown"])
 def test_mtmd_media_metadata(mtmd, kind):
     import io
     import wave
@@ -841,9 +879,9 @@ def test_mtmd_media_metadata(mtmd, kind):
     @mtmd.mtmd_helper_video_decoder_open
     def open_decoder(user, path, data, size, info):
         events.append("open")
-        if kind == "unknown":
+        if kind != "video":
             return None
-        info[0] = mtmd.mtmd_helper_video_stream_info(16, 8, 2, 4, 2)
+        info[0] = mtmd.mtmd_helper_video_stream_info(16, 8, 2, 4, 2, stored_width=12, stored_height=6)
         return 1
     @mtmd.mtmd_helper_video_decoder_read_frame
     def read_frame(*args):
@@ -856,8 +894,9 @@ def test_mtmd_media_metadata(mtmd, kind):
     opt = mtmd.mtmd_helper_init_opt_default()
     opt.video_params.decoder = ctypes.pointer(decoder)
     stream = io.BytesIO()
-    if kind == "image":
-        Image.new("RGB", (13, 7)).save(stream, format="PNG")
+    if kind in ("JPEG", "PNG", "GIF", "BMP"):
+        Image.new("RGB", (13, 7), "red").save(stream, format=kind)
+        kind = "image"
     elif kind == "audio":
         with wave.open(stream, "wb") as wav:
             wav.setparams((1, 2, 16000, 8000, "NONE", "not compressed"))
@@ -874,6 +913,21 @@ def test_mtmd_media_metadata(mtmd, kind):
                 "video": (3, 16, 8, 0, 2, 4), "unknown": (0, 0, 0, 0, -1, -1)}[kind]
     assert tuple(getattr(meta, field) for field, _ in meta._fields_) == expected
     assert events == {"image": [], "audio": [], "video": ["open", "close"], "unknown": ["open"]}[kind]
+    if kind == "image":
+        # Still images decode without a projector or a call to the video decoder.
+        result = mtmd.mtmd_helper_bitmap_init_from_buf(None, buffer, len(buffer), False, opt)
+        try:
+            assert result.bitmap and not result.video_ctx and not events
+            assert mtmd.mtmd_bitmap_get_n_bytes(result.bitmap) == 13 * 7 * 3
+            assert mtmd.mtmd_bitmap_get_data(result.bitmap)[0] > 240
+        finally:
+            if result.bitmap:
+                mtmd.mtmd_bitmap_free(result.bitmap)
+    if kind == "video":
+        opt.video_params.no_pixel_aspect = True
+        assert query(buffer, len(buffer), opt, ctypes.byref(meta)) == 0
+        assert (meta.width, meta.height) == (12, 6)
+        assert events == ["open", "close"] * 2
 
 
 @pytest.mark.parametrize("rate_in,rate_out", [(16000, 16000), (48000, 16000), (16000, 24000), (44100, 16000)])
@@ -981,34 +1035,26 @@ def test_mtmd_chunk_serialization_writable_buffer(mtmd, native_chunks):
             mtmd.mtmd_input_chunk_free(restored)
 
 
-@pytest.mark.parametrize("n_pos", [1, 4])
-def test_mtmd_helper_post_decode_callback(mtmd, n_pos):
+def test_mtmd_helper_post_decode_callback(mtmd):
+    user = ctypes.c_int32(11)
+    record = Mock(return_value=-3)
+    on_range = mtmd.mtmd_helper_post_decode_range_callback(record)
+    on_batch = mtmd.mtmd_helper_post_decode_callback(record)
+    assert mtmd.mtmd_helper_decode_batch_chunk.argtypes[8] is type(on_range)
+    assert mtmd.mtmd_helper_decode_image_chunk.argtypes[8] is type(on_batch)
+    assert on_range(3, 2, ctypes.byref(user)) == -3
+    record.assert_called_once_with(3, 2, ctypes.addressof(user))
+
     embeddings = (ctypes.c_float * 6)(1, 2, 3, 4, 5, 6)
-    positions = (ctypes.c_int32 * (2 * n_pos))(*range(2 * n_pos))
-    batch = mtmd.mtmd_helper_embd_batch(2, embeddings, 3, positions, n_pos, 7)
-    user_data = ctypes.c_int32(11)
-    received = []
-
-    @mtmd.mtmd_helper_post_decode_callback
-    def callback(batch_ptr, user_data_ptr):
-        received.append((
-            ctypes.addressof(batch_ptr.contents),
-            batch_ptr.contents.n_tokens,
-            batch_ptr.contents.n_embd,
-            batch_ptr.contents.n_pos,
-            batch_ptr.contents.seq_id,
-            list(batch_ptr.contents.embd[:6]),
-            list(batch_ptr.contents.pos[:2 * n_pos]),
-            ctypes.cast(user_data_ptr, ctypes.POINTER(ctypes.c_int32)).contents.value,
-        ))
-        return -3
-
-    assert callback(ctypes.byref(batch), ctypes.byref(user_data)) == -3
-    assert received == [(
-        ctypes.addressof(batch), 2, 3, n_pos, 7,
-        [1, 2, 3, 4, 5, 6], list(range(2 * n_pos)), 11,
-    )]
-    assert mtmd.mtmd_helper_decode_image_chunk.argtypes[8] is mtmd.mtmd_helper_post_decode_callback
+    for axes in (1, 4):
+        positions = (ctypes.c_int32 * (2 * axes))(*range(2 * axes))
+        batch = mtmd.mtmd_helper_embd_batch(2, embeddings, 3, positions, axes, 7)
+        assert on_batch(ctypes.byref(batch), ctypes.byref(user)) == -3
+        ptr, data = record.call_args.args
+        view = ptr.contents
+        assert ctypes.addressof(view) == ctypes.addressof(batch) and data == ctypes.addressof(user)
+        assert (view.n_tokens, view.n_embd, view.n_pos, view.seq_id) == (2, 3, axes, 7)
+        assert view.embd[:6] == embeddings[:] and view.pos[:2 * axes] == positions[:]
 
 
 @pytest.mark.parametrize("handler_name", ["MTMDBaseHandler", "MTMDChatHandler"])
@@ -1057,10 +1103,12 @@ def test_mtmd_tokenize_video_policy_and_cleanup(make_handler, mtmd, monkeypatch,
     monkeypatch.setattr(handler, "_init_mtmd_context", Mock())
     monkeypatch.setattr(handler, "mtmd_ctx", 1)
     monkeypatch.setattr(handler, "is_support_video", True)
+    handler.media_marker = "<marker>"
     seen, freed = [], []
 
     def load(ctx, buf, size, placeholder, options):
-        seen.append(options.video_params.no_soundtrack)
+        seen.append((options.video_params.no_soundtrack, options.video_params.no_pixel_aspect,
+                     options.audio_resample_sinc))
         return SimpleNamespace(bitmap=2, video_ctx=3)
 
     monkeypatch.setattr(mtmd, "mtmd_helper_bitmap_init_from_buf", load)
@@ -1075,7 +1123,7 @@ def test_mtmd_tokenize_video_policy_and_cleanup(make_handler, mtmd, monkeypatch,
 
     def request(**kwargs):
         if use_parts:
-            return handler.tokenize_parts(object(), ["clip", b"video"], **kwargs)
+            return handler.tokenize_parts(object(), ["literal <marker><marker>", b"video"], **kwargs)
         return handler.tokenize(object(), "clip<marker>", [b"video"], **kwargs)
 
     for policy in ({}, {"video_no_soundtrack": False}):
@@ -1083,22 +1131,34 @@ def test_mtmd_tokenize_video_policy_and_cleanup(make_handler, mtmd, monkeypatch,
             pass
         assert freed == [2, 3]
         freed.clear()
+    if not use_parts:
+        with pytest.raises(ValueError, match="media marker mismatch"), handler.tokenize(object(), "clip<marker>"):
+            pass
+        assert freed == [4]
+        freed.clear()
     tokenize.assert_not_called()
 
-    for policy, expected in (({}, True), ({"video_no_soundtrack": False}, False), ({}, True)):
+    overrides = dict(video_no_soundtrack=False, video_no_pixel_aspect=True, audio_resample_sinc=True)
+    for name in overrides:
+        with pytest.raises(TypeError, match=name), request(**{name: 1}):
+            pass
+    for policy, expected in (({}, (True, False, False)), (overrides, (False, True, True)), ({}, (True, False, False))):
         with request(allow_video=True, **policy) as chunks:
-            assert chunks.n_tokens == 5 and seen[-1] is expected and not freed
+            assert chunks.n_tokens == 5 and seen[-1] == expected and not freed
         assert freed == [4, 2, 3]
         freed.clear()
 
-    tokenize.return_value = 1
-    with pytest.raises(ValueError, match="tokenization failed"), request(allow_video=True):
-        pass
-    assert freed == [4, 2, 3]
-    freed.clear()
+    for status, hint in ((1, "input part" if use_parts else "marker count mismatch"),
+                         (2, "Media preprocessing failed"), (99, "code 99")):
+        tokenize.return_value = status
+        with pytest.raises(ValueError, match=hint), request(allow_video=True, **overrides):
+            pass
+        assert freed == [4, 2, 3]
+        freed.clear()
     monkeypatch.setattr(handler, "is_support_video", False)
     with pytest.raises(ValueError, match="does not support video"), request(allow_video=True):
         pass
+    assert seen[-1] == (True, False, False)
     assert freed == [2, 3]
 
 
@@ -1513,13 +1573,16 @@ def test_media_chunk_identity_uses_content_and_subchunk_not_url(chunk_ledger):
 
 
 @pytest.mark.parametrize("field, value", [("fps_target", 0.5), ("timestamp_interval_ms", 1000),
-                                         ("no_soundtrack", True), ("decoder", "custom-decoder")])
-def test_media_chunk_identity_includes_video_sampling(chunk_ledger, field, value):
+                                         ("no_soundtrack", True), ("no_pixel_aspect", True),
+                                         ("audio_resample_sinc", True), ("decoder", "custom-decoder")])
+def test_media_chunk_identity_includes_preprocessing(chunk_ledger, field, value):
     handler, ledger = chunk_ledger
     media = [{"type": "video", "video": "same.mp4"}]
     first = ledger([(1, b"video+0")], media)
     if field == "decoder":
         handler._video_decoder_cache_key = value
+    elif field == "audio_resample_sinc":
+        handler._mtmd_helper_init_opt.audio_resample_sinc = value
     else:
         setattr(handler._mtmd_helper_init_opt.video_params, field, value)
     changed = ledger([(1, b"video+0")], media)
@@ -1745,7 +1808,7 @@ def test_tts_model_specific_frame_limits(audio_pipeline, kind, frames, native_li
 
 
 @pytest.mark.parametrize("kind,stage", [
-    (1, "set_input"), (2, "set_input"), (7, "invalid_input"), (8, "step_prompt"), (3, "step_gen"),
+    (1, "set_input"), (1, "reference"), (2, "set_input"), (7, "invalid_input"), (8, "step_prompt"), (3, "step_gen"),
     (7, "get_output"), (1, "missing_hidden"), (3, "abort"), (8, "abort"), (7, "invalid_output"),
 ])
 def test_tts_failure_can_be_followed_by_success(audio_pipeline, monkeypatch, stage, kind):
@@ -1756,8 +1819,12 @@ def test_tts_failure_can_be_followed_by_success(audio_pipeline, monkeypatch, sta
     request = dict(llama=llama, text="hello", response_format=response_format)
     if kind == 2:
         request["voice"] = "alba"
+    elif stage == "reference":
+        request["speaker_reference"] = b"RIFF0000WAVE"
+    elif stage == "set_input":
+        request["language"] = "en"
     with monkeypatch.context() as patch:
-        state.fail = stage
+        state.fail = "set_input" if stage == "reference" else stage
         if stage == "abort":
             def abort(ctx, batch):
                 llama._abort_event.set()
@@ -1766,8 +1833,13 @@ def test_tts_failure_can_be_followed_by_success(audio_pipeline, monkeypatch, sta
         elif stage == "invalid_output":
             ctypes.memmove(output, struct.pack("4f", -1, -1, -1, -1), 16)
         with pytest.raises(InterruptedError if stage == "abort" else ValueError if stage == "invalid_input" else RuntimeError,
-                           match="invalid audio" if stage == "invalid_output" else None):
+                           match="invalid audio" if stage == "invalid_output" else None) as exc:
             generator.create_speech(**request)
+        if state.fail == "set_input":
+            message = str(exc.value)
+            assert "TTS set_input failed (code 1)" in message
+            assert ("language code" in message) == ("language" in request)
+            assert ("5 mel frames" in message) == ("speaker_reference" in request)
     backend.mtmd_helper_gen_audio_reset.assert_called_once()
     if kind in (1, 3):
         factory.return_value.close.assert_called_once()
@@ -2123,7 +2195,7 @@ def test_tts_retries_initialization_then_rejects_rebinding(audio_pipeline, failu
         backend.mtmd_helper_get_capabilities.side_effect = [RuntimeError("capability query"), cap]
     if failure == "helper":
         backend.mtmd_helper_gen_audio_init.side_effect = [None, 456]
-    with pytest.raises((ValueError, RuntimeError), match="Failed to load mtmd|capability query|initialize TTS helper"):
+    with pytest.raises((ValueError, RuntimeError), match="Failed to load mtmd.*native logs|capability query|initialize TTS helper"):
         generator.create_speech(llama=other, text="hello")
     assert generator._bound_model is generator.mtmd_ctx is generator._audio_ctx is None
     assert [call.args[0] for call in backend.mtmd_free.call_args_list] == ([] if failure == "projector" else [111])
@@ -2224,45 +2296,93 @@ def vision_model(request):
             pytest.fail("LLAMA_TEST_HYBRID_MODEL and LLAMA_TEST_MMPROJ are required in Actions")
         pytest.skip("Set LLAMA_TEST_HYBRID_MODEL and LLAMA_TEST_MMPROJ for media tests")
     assert all(os.path.isfile(path) for path in paths), paths
-    handler = Qwen35ChatHandler(mmproj_path=paths[1], use_gpu=False,
-                               image_max_tokens=64, verbose=False, enable_thinking=False)
-    llm = None
-    try:
-        configs = {
-            "ngram": SpecConfig(spec_type=SpeculativeType.NGRAM_MAP_K,
-                                ngram_size_n=2, ngram_size_m=4),
-            "mtp": SpecConfig(spec_type=SpeculativeType.DRAFT_MTP, draft_n_max=3),
-            "mtp-device": SpecConfig(spec_type=SpeculativeType.DRAFT_MTP, draft_n_max=3),
-        }
-        llm = Llama(model_path=paths[0], chat_handler=handler, n_ctx=512,
-                    n_batch=32, n_ubatch=32, n_gpu_layers=0, verbose=False,
-                    ctx_checkpoints=4, speculative=configs.get(request.param))
+    spec = None
+    if request.param == "ngram":
+        spec = SpecConfig(spec_type=SpeculativeType.NGRAM_MAP_K, ngram_size_n=2, ngram_size_m=4)
+    elif request.param in ("mtp", "mtp-device"):
+        spec = SpecConfig(spec_type=SpeculativeType.DRAFT_MTP, draft_n_max=3)
+    with Qwen35ChatHandler(
+        mmproj_path=paths[1], use_gpu=False, image_max_tokens=64, verbose=False, enable_thinking=False,
+    ) as handler, closing(Llama(
+        model_path=paths[0], chat_handler=handler, n_ctx=512, n_batch=32, n_ubatch=32,
+        n_gpu_layers=0, verbose=False, ctx_checkpoints=4, speculative=spec,
+    )) as llm:
         if request.param == "mtp-device":
             llm._ctx.n_rs_seq = lambda: 0
             llm.speculative._use_native_draft_rollback = False
         yield llm, handler
-    finally:
-        if llm is not None:
-            llm.close()
-        handler.close()
 
 
-def _color_chat(llm, color, stream=False, *, prompt="Name the color. Answer in one word.", max_tokens=8):
-    import base64
+def _color_png(color):
     import io
     from PIL import Image
     buffer = io.BytesIO()
     Image.new("RGB", (256, 256), color).save(buffer, format="PNG")
-    url = "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode()
-    return llm.create_chat_completion(messages=[{"role": "user", "content": [
+    return buffer.getvalue()
+
+
+def _color_chat(llm, color, stream=False, *, prompt="Name the color. Answer in one word.", max_tokens=8):
+    import base64
+    url = "data:image/png;base64," + base64.b64encode(_color_png(color)).decode()
+    result = llm.create_chat_completion(messages=[{"role": "user", "content": [
         {"type": "image_url", "image_url": {"url": url}},
         {"type": "text", "text": prompt},
     ]}], max_tokens=max_tokens, temperature=0, seed=42, stream=stream)
+    return result if stream else result["choices"][0]["message"]["content"]
+
+
+@pytest.mark.parametrize("vision_model", ["plain"], indirect=True, scope="module")
+def test_real_media_batch_transfer_and_decode(vision_model, mtmd):
+    import llama_cpp
+    from llama_cpp import _ggml
+
+    llm, handler = vision_model
+    llm.reset()
+    with handler.tokenize(llm, None, parts=[_color_png("blue")]) as request, ExitStack() as cleanup:
+        cleanup.callback(llm.reset)
+        chunks = (mtmd.mtmd_input_chunks_get(request._chunks, i)
+                  for i in range(mtmd.mtmd_input_chunks_size(request._chunks)))
+        chunk = next(c for c in chunks if handler._is_image_chunk(mtmd.mtmd_input_chunk_get_type(c)))
+        count = mtmd.mtmd_input_chunk_get_n_tokens(chunk)
+        batch = mtmd.mtmd_batch_init(handler.mtmd_ctx)
+        assert batch
+        cleanup.callback(mtmd.mtmd_batch_free, batch)
+        dst = llama_cpp.llama_batch_ext_init(llm.ctx)
+        assert dst
+        cleanup.callback(llama_cpp.llama_batch_ext_free, dst)
+        transfer = mtmd.mtmd_batch_transfer_output
+        for _ in range(2):
+            mtmd.mtmd_batch_clear(batch)
+            assert transfer(batch, chunk, dst, 0, 0, 0, 1) < 0
+            assert mtmd.mtmd_batch_add_chunk(batch, chunk) == 0
+            assert mtmd.mtmd_batch_encode(batch) == 0
+        assert transfer(batch, chunk, dst, 0, 0, count, 1) < 0
+        assert transfer(batch, chunk, dst, 0, 0, 1, 1) == 0
+
+        # Append a row from the borrowed host view to the same destination.
+        width = llm.n_embd_inp()
+        src = _ggml.ggml_tensor(type=_ggml.GGMLType.GGML_TYPE_F32)
+        src.ne[:] = (width, count, 1, 1)
+        row_bytes = ctypes.sizeof(ctypes.c_float) * width
+        src.nb[:] = (ctypes.sizeof(ctypes.c_float), row_bytes, row_bytes * count, row_bytes * count)
+        src.data = ctypes.cast(mtmd.mtmd_batch_get_output_embd(batch, chunk), ctypes.c_void_p)
+        assert llama_cpp.llama_batch_ext_add_embd_tensor(dst, 0, src, count, 1) == -2
+        assert llama_cpp.llama_batch_ext_add_embd_tensor(dst, 0, src, 0, 1) == 1
+
+        ranges = Mock(return_value=0)
+        on_range = mtmd.mtmd_helper_post_decode_range_callback(ranges)
+        past = llama_cpp.llama_pos()
+        assert mtmd.mtmd_helper_decode_batch_chunk(
+            handler.mtmd_ctx, llm.ctx, chunk, batch, 0, 0, llm.n_batch, ctypes.byref(past), on_range, None
+        ) == 0
+        assert [call.args for call in ranges.call_args_list] == [
+            (i, min(llm.n_batch, count - i), None) for i in range(0, count, llm.n_batch)
+        ]
+        assert past.value == mtmd.mtmd_input_chunk_get_n_pos(chunk)
 
 
 def test_real_inkling2_image_chat_with_dspark(monkeypatch):
     import re
-    from contextlib import closing
     from llama_cpp import Llama
     from llama_cpp.llama_multimodal import GenericMTMDChatHandler
     from llama_cpp.llama_speculative import SpecConfig, SpeculativeType
@@ -2294,11 +2414,10 @@ def test_real_inkling2_image_chat_with_dspark(monkeypatch):
         responses = {}
         for color in ("red", "blue", "red"):
             rows.clear()
-            result = _color_chat(
+            answer = _color_chat(
                 llm, color, prompt="What is the dominant color of the image? Describe it in one short sentence.",
                 max_tokens=128,
             )
-            answer = result["choices"][0]["message"]["content"]
             assert answer and re.search(rf"\b{color}\b", answer, re.IGNORECASE)
             assert len(rows) > 1 and 0 < max(rows) <= llm.n_batch
             stats = llm.last_speculative_stats
@@ -2308,21 +2427,22 @@ def test_real_inkling2_image_chat_with_dspark(monkeypatch):
             responses[color] = answer
 
 
-def test_real_media_changed_image_and_interrupted_retry(vision_model, monkeypatch):
+def test_real_media_image_reuse_and_retry(vision_model, monkeypatch):
     import numpy as np
 
-    llm, _ = vision_model
+    llm, handler = vision_model
     references = {}
     ledgers = {}
     engine = llm.speculative
     is_mtp = getattr(engine, "process_media", None) is not None
     media_rows = []
     if is_mtp:
-        original = engine.process_media
+        process_media = engine.process_media
+
         def consume(batch):
             media_rows.append(batch.n_tokens)
             target_h = engine._copy_rows(llm._ctx.get_embeddings_nextn(), batch.n_tokens, engine.n_embd)
-            result = original(batch)
+            result = process_media(batch)
             np.testing.assert_array_equal(engine.pending_h, target_h[-1])
             assert engine.draft_context.memory_seq_pos_max(0) == llm._ctx.memory_seq_pos_max(0)
             return result
@@ -2332,7 +2452,7 @@ def test_real_media_changed_image_and_interrupted_retry(vision_model, monkeypatc
         # and MTP verification batches need not produce identical greedy text.
         llm.reset()
         media_rows.clear()
-        references[color] = _color_chat(llm, color)["choices"][0]["message"]["content"]
+        references[color] = _color_chat(llm, color)
         assert references[color]
         if is_mtp:
             assert len(media_rows) > 1 and max(media_rows) <= llm.n_batch
@@ -2344,30 +2464,22 @@ def test_real_media_changed_image_and_interrupted_retry(vision_model, monkeypatc
         assert ledgers[color]
     assert ledgers["red"] != ledgers["blue"]
     for color in ("red", "red", "blue"):
-        assert _color_chat(llm, color)["choices"][0]["message"]["content"] == references[color]
-    stream = _color_chat(llm, "red", stream=True)
-    try:
+        assert _color_chat(llm, color) == references[color]
+    with closing(_color_chat(llm, "red", stream=True)) as stream:
         next(stream)
         next(stream)
-    finally:
-        stream.close()
-    assert _color_chat(llm, "blue")["choices"][0]["message"]["content"] == references["blue"]
-    llm.reset()
+    assert _color_chat(llm, "blue") == references["blue"]
 
-
-def test_real_media_partial_decode_failure_then_retry(vision_model, monkeypatch):
-    llm, handler = vision_model
-    llm.reset()
-    reference = _color_chat(llm, "blue")["choices"][0]["message"]["content"]
-    helper = ("mtmd_helper_decode_image_chunk" if
-              getattr(llm.speculative, "process_media", None) is not None else
-              "mtmd_helper_eval_chunk_single")
-    original = getattr(handler._mtmd_cpp, helper)
+    # Fail after committing the red image, then retry against the same cold blue reference.
+    helper = "mtmd_helper_decode_image_chunk" if is_mtp else "mtmd_helper_eval_chunk_single"
+    decode = getattr(handler._mtmd_cpp, helper)
     committed = []
+
     def fail_after_commit(*args):
-        assert original(*args) == 0
+        assert decode(*args) == 0
         committed.append(llm._ctx.memory_seq_pos_max(0))
         return 1
+
     with monkeypatch.context() as patch:
         patch.setattr(handler._mtmd_cpp, helper, fail_after_commit)
         with pytest.raises(ValueError, match="Media evaluation failed"):
@@ -2376,8 +2488,8 @@ def test_real_media_partial_decode_failure_then_retry(vision_model, monkeypatch)
     assert llm.n_tokens == 0 and llm._ctx.memory_seq_pos_max(0) == -1
     assert llm._prefilled_prompt is None and llm._restored_logits is None
     assert not llm._hybrid_cache_mgr.checkpoints
-    if getattr(llm.speculative, "process_media", None) is not None:
-        assert llm.speculative.draft_context.memory_seq_pos_max(0) == -1
-        assert not llm.speculative.pending_h.any()
-    assert _color_chat(llm, "blue")["choices"][0]["message"]["content"] == reference
+    if is_mtp:
+        assert engine.draft_context.memory_seq_pos_max(0) == -1
+        assert not engine.pending_h.any()
+    assert _color_chat(llm, "blue") == references["blue"]
     llm.reset()

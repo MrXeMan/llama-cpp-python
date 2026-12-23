@@ -3,7 +3,7 @@ title: Llama Class
 module_name: llama_cpp.llama
 source_file: llama_cpp/llama.py
 class_name: Llama
-last_updated: 2026-11-30
+last_updated: 2026-12-20
 version_target: "latest"
 ---
 
@@ -43,24 +43,23 @@ model allocation for inspection and planning rather than inference.
 | `model_shards` | `Optional[Sequence[str]]` | `None` | Extra GGUF files, including external PLE tables. The main model stays first; repeated paths are deduplicated. Native numbered-shard discovery and validation still apply. |
 | `mmproj_path` | `Optional[str]` | `None` | Optional multimodal projection GGUF. When provided, `Llama` creates a generic MTMD chat handler; it replaces an explicitly supplied `chat_handler`. Prefer passing it by keyword. |
 | `n_gpu_layers` | `Union[int, Literal["auto", "all"]]` | `"auto"` | Maximum number of model layers stored in VRAM:<br>• `auto`/`-1`: auto-selected by llama.cpp<br>• `all`/`-2`: all possible layers<br>• positive integer N: offload up to N layers<br>• `0`: disable layer offload |
-| `cpu_moe` | `bool` | `False` | Whether to keep all MoE weights on CPU |
-| `n_cpu_moe` | `int` | `0` | Number of first N MoE layers to keep on CPU (compatible with `cpu_moe`) |
-| `split_mode` | `int` | `LLAMA_SPLIT_MODE_LAYER` | Model GPU split mode:<br>• `LLAMA_SPLIT_MODE_NONE`: single GPU<br>• `LLAMA_SPLIT_MODE_ROW`: row-level split<br>• `LLAMA_SPLIT_MODE_LAYER`: layer-level split |
+| `cpu_moe` | `bool` | `False` | Keep MoE expert weights on the CPU across all layers. Takes precedence over `n_cpu_moe`. |
+| `n_cpu_moe` | `int` | `0` | Keep expert weights in the first N model layers on the CPU. See [CPU MoE on hybrid processors](#cpu-moe-on-hybrid-processors). |
+| `split_mode` | `int` | `LLAMA_SPLIT_MODE_LAYER` | Choose [how to distribute the model across GPUs](#gpu-split-modes). |
 | `load_mode` | `int` (`llama_load_mode`) | `LLAMA_LOAD_MODE_AUTO` | How model data is loaded. `AUTO` lets llama.cpp choose from device capabilities; the explicit `LLAMA_LOAD_MODE_*` values are described below. |
 | `lazy_mode` | `int` (`llama_lazy_mode`) | `LLAMA_LAZY_MODE_AUTO` | Controls on-demand reads for architecture-marked tensors when mmap is active. |
-| `main_gpu` | `int` | `0` | With `LLAMA_SPLIT_MODE_NONE`, selects the GPU for the whole model. With `ROW`, selects the GPU for small tensors and intermediate results. It is ignored with `LAYER`. RPC devices precede selected local GPUs in the device order. |
+| `main_gpu` | `int` | `0` | Device index for single-GPU mode (`LLAMA_SPLIT_MODE_NONE`). RPC devices precede selected local GPUs in the device order. |
 | `tensor_split` | `Optional[List[float]]` | `None` | Proportional split of tensors across GPUs (max `LLAMA_MAX_DEVICES`). With RPC, supply one value per selected remote and local GPU device, in device order. |
 | `rpc_servers` | `Optional[Union[str, Sequence[str]]]` | `None` | RPC endpoints as `host:port` strings or one comma-separated string. Each endpoint may expose multiple devices. Requires an available RPC backend and compatible server. |
 | `rpc_local_devices` | `Optional[Sequence[str]]` | `None` | Local GPU device names to include after RPC devices. `None` selects default local GPUs; `[]` selects only remote devices. Requires `rpc_servers`. |
 | `kv_overrides` | `Optional[Dict[str, Union[bool, int, float, str]]]` | `None` | Key-value overrides for the model metadata. |
-| `use_mmap`, `use_direct_io`, `use_mlock` | `bool` | `False` | Deprecated compatibility arguments. They no longer configure native loading; use `load_mode`. |
 | `vocab_only` | `bool` | `False` | Load model metadata and vocabulary without weight tensors. |
 | `check_tensors` | `bool` | `False` | Validate tensor data while loading the model. This increases load time. |
 | `use_extra_bufts` | `bool` | `True` | Allow extra backend buffer types, including supported weight-repacking paths. |
 | `no_host` | `bool` | `False` | Bypass the ordinary host buffer so compatible extra buffer types can be used. Advanced backend option. |
-| `no_alloc` | `bool` | `False` | Load metadata and simulate model allocation without allocating tensor data. Intended for inspection and planning rather than inference. |
+| `no_alloc` | `bool` | `False` | Simulate tensor allocation for [model inspection](#model-inspection). Overrides `load_mode` with `LLAMA_LOAD_MODE_NONE`. |
 | `load_mtp` | `bool` | `False` | Load the target model's NextN/MTP tensors. This is enabled automatically for built-in MTP through `speculative`; normally it should not be set manually. |
-| `numa` | `Union[bool, int]` | `False` | NUMA strategy (e.g., `GGML_NUMA_STRATEGY_DISTRIBUTE`). |
+| `numa` | `Union[bool, int]` | `False` | [CPU thread placement](#numa-strategies) on multi-node NUMA systems. |
 
 RPC registration is process-wide, but each `Llama` instance passes its own
 explicit device list. RPC model construction rejects row split mode and fails
@@ -107,6 +106,11 @@ arguments. It accepts a member of `llama_cpp.llama_load_mode`:
 | `LLAMA_LOAD_MODE_MMAP_MLOCK` | `3` | Memory-map the model and keep its mapped pages in RAM. |
 | `LLAMA_LOAD_MODE_DIRECT_IO` | `4` | Use direct I/O when it is available. |
 
+With `no_alloc=True`, Python always uses `LLAMA_LOAD_MODE_NONE`, even if you
+select a mode explicitly. This avoids a native assertion when `AUTO` or an
+explicit mode selects memory mapping. Serialized settings retain the effective
+mode. To run inference, load the model again with `no_alloc=False`.
+
 `lazy_mode` accepts a member of `llama_cpp.llama_lazy_mode`:
 
 | Value | Integer | Description |
@@ -125,10 +129,10 @@ llm = llama_cpp.Llama(
 )
 ```
 
-The legacy loading arguments are retained only for call compatibility. They no
-longer configure the underlying model parameters and may emit a deprecation
-warning; set `load_mode` explicitly instead. Use the following migration
-mapping:
+As of **0.4.12**, passing any of the old loading flags to `Llama()` raises
+`TypeError`, even when set to `False`. Omit them for automatic loading or
+choose the mode below. Older pickles use this mapping on restore. An explicit
+`load_mode` takes precedence over legacy flags.
 
 | Legacy configuration | Replacement |
 | :--- | :--- |
@@ -137,6 +141,34 @@ mapping:
 | `use_mmap=False, use_mlock=True` | `load_mode=LLAMA_LOAD_MODE_MLOCK` |
 | `use_mmap=True, use_mlock=True` | `load_mode=LLAMA_LOAD_MODE_MMAP_MLOCK` |
 | `use_direct_io=True` | `load_mode=LLAMA_LOAD_MODE_DIRECT_IO` |
+
+#### GPU Split Modes
+
+Pass a member of `llama_cpp.llama_split_mode` as `split_mode`.
+`n_gpu_layers` controls how much to offload. For multiple GPUs,
+`tensor_split=[3, 1]` requests a 3:1 distribution in device order.
+
+| Member | Value | Behavior |
+| --- | ---: | --- |
+| `LLAMA_SPLIT_MODE_NONE` | 0 | Use the GPU selected by `main_gpu`. |
+| `LLAMA_SPLIT_MODE_LAYER` | 1 | Distribute layers and their KV cache across GPUs (default). |
+| `LLAMA_SPLIT_MODE_ROW` | 2 | Split supported weight matrices by row. Unavailable with RPC. |
+| `LLAMA_SPLIT_MODE_TENSOR` | 3 | Split weights and KV cache for tensor parallelism (experimental). |
+
+`TENSOR` requires a supported architecture and [Flash Attention](#attention-and-flash-attention).
+Leave `moe_cache_size=0` in this mode.
+
+#### NUMA Strategies
+
+On GNU/Linux hosts with multiple NUMA nodes, select a process-wide strategy
+before loading the first model. Pass these constants directly from `llama_cpp`.
+
+| Constant | Value | CPU thread placement |
+| --- | ---: | --- |
+| `GGML_NUMA_STRATEGY_DISABLED` | 0 | Skip NUMA initialization (`False`, default). |
+| `GGML_NUMA_STRATEGY_DISTRIBUTE` | 1 | Spread threads across nodes (`True`). |
+| `GGML_NUMA_STRATEGY_ISOLATE` | 2 | Keep threads on the node where initialization ran. |
+| `GGML_NUMA_STRATEGY_NUMACTL` | 3 | Respect the CPU affinity set by `numactl`. |
 
 ### Context & Batch Parameters
 
@@ -153,20 +185,30 @@ mapping:
 | `n_outputs_max_per_seq` | `int` | `1` | Maximum outputs per sequence with an attached backend sampler. `0` uses the effective `n_outputs_max`; larger values are capped at that limit. |
 | `moe_cache_size` | `int` | `0` | Experimental device cache budget in bytes for MoE experts kept in host memory, distributed among devices like layers. `0` disables it. Requires a GPU and MoE model; tensor parallelism is unsupported. |
 | `moe_cache_cpu_share` | `float` | `0.0` | Experimental share of MoE cache misses computed on CPU instead of uploaded to GPU when caching is enabled. Must be finite and in `[0, 1]`; `0` uploads all misses. Preserved when serializing and restoring constructor settings. |
-| `n_threads` | `Optional[int]` | `None` | Number of threads for generation (defaults to CPU count // 2). |
-| `n_threads_batch` | `Optional[int]` | `None` | Number of threads for batch processing (defaults to CPU count). |
-| `ctx_type` | `int` | `LLAMA_CONTEXT_TYPE_DEFAULT` | Context implementation selected by llama.cpp. Keep the default unless a model or backend requires another context type. |
+| `n_threads` | `Optional[int]` | `None` | CPU threads for single-token microbatches. Defaults to half the logical CPU count, rounded down, with a minimum of one. |
+| `n_threads_batch` | `Optional[int]` | `None` | CPU threads for multi-token microbatches, including prompt processing and speculative verification. Defaults to the logical CPU count. |
+| `ctx_type` | `int` | `LLAMA_CONTEXT_TYPE_DEFAULT` | [Context type](#context-types) for the main model or an MTP draft. |
+
+#### Context Types
+
+| `llama_cpp.llama_context_type` member | Value | Use |
+| --- | ---: | --- |
+| `LLAMA_CONTEXT_TYPE_DEFAULT` | 0 | Main inference context, including the target of speculative decoding. |
+| `LLAMA_CONTEXT_TYPE_MTP` | 1 | Draft context for a model with MTP layers. |
+
+For [MTP decoding](../modules/LlamaSpeculative.md#mtp-engine), configure
+`speculative` with `SpecConfig`. Python sets the draft context type automatically.
 
 ### Embedding, Attention & KV Parameters
 
 | Parameter | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `embeddings` | `bool` | `False` | Enable embedding extraction alongside logits. Must be `True` before calling `embed()` or `create_embedding()`. |
-| `pooling_type` | `int` | `LLAMA_POOLING_TYPE_UNSPECIFIED` | Pooling strategy for embedding output. `UNSPECIFIED` follows model metadata, `NONE` returns token-level vectors, and `RANK` returns classifier or reranking output. |
-| `attention_type` | `Optional[int]` | `LLAMA_ATTENTION_TYPE_UNSPECIFIED` | Attention mode used by the context. `None` is normalized to `UNSPECIFIED`, which lets llama.cpp select the model-compatible behavior. |
+| `pooling_type` | `int` | `LLAMA_POOLING_TYPE_UNSPECIFIED` | Choose a [pooling mode](../features/embeddings-rerank.md#pooling-modes) such as `llama_cpp.LLAMA_POOLING_TYPE_MEAN`. The default follows model metadata. |
+| `attention_type` | `Optional[int]` | `LLAMA_ATTENTION_TYPE_UNSPECIFIED` | [Attention mask](#attention-and-flash-attention). `None` follows model metadata. |
 | `logits_all` | `bool` | `False` | Retain logits for every evaluated token instead of only requested outputs. Completion log probabilities require this mode. |
-| `flash_attn_type` | `Optional[int]` | `LLAMA_FLASH_ATTN_TYPE_AUTO` | Controls when Flash Attention is enabled. `None` is normalized to `AUTO`. |
-| `rope_scaling_type` | `Optional[int]` | `LLAMA_ROPE_SCALING_TYPE_UNSPECIFIED` | RoPE scaling strategy. The unspecified value follows model metadata. |
+| `flash_attn_type` | `Optional[int]` | `LLAMA_FLASH_ATTN_TYPE_AUTO` | [Flash Attention](#attention-and-flash-attention) setting. `None` selects `AUTO`. |
+| `rope_scaling_type` | `Optional[int]` | `LLAMA_ROPE_SCALING_TYPE_UNSPECIFIED` | [RoPE scaling mode](#rope-scaling-modes). `None` follows model metadata. |
 | `rope_freq_base` | `float` | `0.0` | RoPE base frequency override. `0.0` follows model metadata. |
 | `rope_freq_scale` | `float` | `0.0` | RoPE frequency scaling override. `0.0` follows model metadata. |
 | `yarn_ext_factor` | `float` | `-1.0` | YaRN extrapolation mix factor. A negative value follows model metadata. |
@@ -175,11 +217,103 @@ mapping:
 | `yarn_beta_slow` | `float` | `1.0` | YaRN high-correction dimension. |
 | `yarn_orig_ctx` | `int` | `0` | Original YaRN context size. `0` follows model metadata. |
 | `offload_kqv` | `bool` | `True` | Offload K, Q, and V tensor operations to the selected device when supported. |
-| `no_perf` | `bool` | `False` | Disable native performance timing collection when `True`. |
+| `no_perf` | `bool` | `False` | Set to `True` to disable [native performance timing](#native-performance-timing) for prefill, decode, and sampling. |
 | `op_offload` | `Optional[bool]` | `None` | Whether supported host tensor operations may be offloaded to a device. `None` keeps llama.cpp's default. |
 | `swa_full` | `Optional[bool]` | `None` | Use a full-size sliding-window-attention cache. `None` keeps llama.cpp's default. |
 | `kv_unified` | `Optional[bool]` | `None` | Use a shared KV buffer for all sequences; otherwise total capacity is partitioned across `n_seq_max` slots. `None` preserves the native default. `LlamaEmbedding` forces `True`. |
-| `type_k` / `type_v` | `Optional[int]` | `None` | KV cache data types for keys and values. `None` uses llama.cpp defaults. |
+| `type_k` / `type_v` | `Optional[int]` | `None` | [KV cache data types](#kv-cache-data-types) for keys and values. `None` keeps the native default for each. |
+
+#### Native performance timing
+
+`Llama` and the Python server default to `no_perf=False`, matching llama.cpp's
+`common_params` and `common_params_sampling`. Both low-level C API factories,
+`llama_context_default_params()` and `llama_sampler_chain_default_params()`,
+return `no_perf=True`. If you build a context and sampler chain directly, set
+`no_perf=False` on each to collect both sets of timings.
+
+- Use `verbose=False` to suppress timing reports while keeping timing enabled.
+- Use `no_perf=True` to stop accumulating native prefill (`t_p_eval_ms`),
+  decode (`t_eval_ms`), and sampler (`t_sample_ms`) times. With timing disabled,
+  these fields stay at zero on a fresh context and chain. Use elapsed wall
+  time to measure end-to-end throughput.
+- Token counts, sampler accept counts, model load time, response `usage`, and
+  [Python speculative decoding statistics](../modules/LlamaSpeculative.md#runtime-statistics)
+  remain available.
+
+#### Attention and Flash Attention
+
+`attention_type` controls which tokens can attend to each other.
+`flash_attn_type` controls how the backend computes attention.
+
+| `llama_cpp.llama_attention_type` member | Value | Behavior |
+| --- | ---: | --- |
+| `LLAMA_ATTENTION_TYPE_UNSPECIFIED` | -1 | Use the model's attention mask (default). |
+| `LLAMA_ATTENTION_TYPE_CAUSAL` | 0 | Each token can attend to itself and earlier tokens. |
+| `LLAMA_ATTENTION_TYPE_NON_CAUSAL` | 1 | Allow attention to later tokens as well. |
+
+| `llama_cpp.llama_flash_attn_type` member | Value | Behavior |
+| --- | ---: | --- |
+| `LLAMA_FLASH_ATTN_TYPE_AUTO` | -1 | Let llama.cpp select the implementation (default). |
+| `LLAMA_FLASH_ATTN_TYPE_DISABLED` | 0 | Disable Flash Attention. |
+| `LLAMA_FLASH_ATTN_TYPE_ENABLED` | 1 | Request Flash Attention on a compatible backend. |
+
+Tensor parallelism and a quantized **V** cache require Flash Attention.
+For either setting, llama.cpp enables it under `AUTO` and rejects
+`DISABLED` during context creation.
+
+#### KV Cache Data Types
+
+Set `type_k` and `type_v` independently of the GGUF weight quantization.
+Import `GGMLType` from `llama_cpp._ggml`. Common choices include the following.
+
+| `GGMLType` member | Value | Storage |
+| --- | ---: | --- |
+| `GGML_TYPE_F16` | 1 | Half precision (native default for both K and V). |
+| `GGML_TYPE_F32` | 0 | Single precision. |
+| `GGML_TYPE_BF16` | 30 | BFloat16. |
+| `GGML_TYPE_Q8_0` | 8 | 8-bit block quantization. |
+| `GGML_TYPE_Q4_0` | 2 | 4-bit block quantization. |
+
+Lower precision can save memory at the cost of accuracy. Some architectures
+require matching K and V types. With Flash Attention, the quantization block
+size must divide the corresponding attention head dimension.
+
+This example uses a text-generation GGUF on one GPU with Flash Attention
+and Q8_0 cache support. If the model or backend rejects Q8_0, omit both
+cache overrides to use the defaults.
+
+```python
+import llama_cpp as lc
+from llama_cpp._ggml import GGMLType
+
+llm = lc.Llama(
+    model_path="/path/to/model/model.gguf",
+    n_gpu_layers="all",
+    split_mode=lc.llama_split_mode.LLAMA_SPLIT_MODE_NONE,
+    flash_attn_type=lc.llama_flash_attn_type.LLAMA_FLASH_ATTN_TYPE_AUTO,
+    type_k=GGMLType.GGML_TYPE_Q8_0,
+    type_v=GGMLType.GGML_TYPE_Q8_0,
+    verbose=False,
+)
+try:
+    result = llm.create_completion(prompt="The sky is", max_tokens=16)
+    print(result["choices"][0]["text"])
+finally:
+    llm.close()
+```
+
+#### RoPE Scaling Modes
+
+Use the model's trained settings unless its documentation specifies an
+override. Set `n_ctx` separately to request the runtime context size.
+
+| `llama_cpp.llama_rope_scaling_type` member | Value | Behavior |
+| --- | ---: | --- |
+| `LLAMA_ROPE_SCALING_TYPE_UNSPECIFIED` | -1 | Follow the model's scaling configuration (default). |
+| `LLAMA_ROPE_SCALING_TYPE_NONE` | 0 | Disable scaling and force the frequency scale to 1. |
+| `LLAMA_ROPE_SCALING_TYPE_LINEAR` | 1 | Apply linear scaling using `rope_freq_scale`. |
+| `LLAMA_ROPE_SCALING_TYPE_YARN` | 2 | Use YaRN with the `yarn_*` parameters above. |
+| `LLAMA_ROPE_SCALING_TYPE_LONGROPE` | 3 | Use LongRoPE on a model with the required scaling factors. |
 
 ### Advanced, Chat & Sampling Parameters
 
@@ -189,14 +323,21 @@ mapping:
 | `chat_handler` | `Optional[LlamaChatCompletionHandler]` | `None` | Optional custom handler. See [Qwen image chat](../examples/vision/vision-qwen.md) for a custom multimodal handler. |
 | `chat_template_name` | `Optional[str]` | `None` | Named chat template passed to the generic MTMD handler created by `mmproj_path`. |
 | `chat_handler_kwargs` | `Dict[str, Any]` | `{}` | Additional keyword arguments passed to the generic MTMD chat handler created by `mmproj_path`. |
-| `tokenizer` | `Optional[BaseLlamaTokenizer]` | `None` | Override the tokenizer used by the high-level API. By default, `LlamaTokenizer` wraps the loaded model vocabulary. |
-| `draft_model` | `Optional[LlamaDraftModel]` | `None` | Deprecated stateless draft callback kept for compatibility. New code should use `speculative`. |
-| `speculative` | `Optional[Union[SpecConfig, LlamaSpecEngine]]` | `None` | Stateful speculative configuration or engine. Supports the complete begin/draft/process/accept lifecycle; it cannot be combined with `draft_model`. |
+| `tokenizer` | `Optional[BaseLlamaTokenizer]` | `None` | Override [`tokenize()` and `detokenize()`](#tokenization-and-special-tokens). The default uses the model's GGUF vocabulary. |
+| `speculative` | `Optional[Union[SpecConfig, LlamaSpecEngine]]` | `None` | Pass a [configuration or engine](../modules/LlamaSpeculative.md#data-classes-and-interfaces). Omit it for ordinary generation. |
 | `ctx_checkpoints` | `int` | `16` | Max hybrid/recurrent prompt checkpoints to keep. `0` disables these snapshots. Ordinary text requests can still extend the live prefix; branching or shorter prompts require a fresh prefill. See [zero-checkpoint limits](../features/caching.md#hybrid-checkpoints-and-cache-misses). |
 | `checkpoint_interval` | `int` | `4096` | Token interval for saving periodic Hybrid/Recurrent checkpoints during long prompt evaluation. |
 | `checkpoint_on_device` | `bool` | `False` | Store Hybrid/Recurrent checkpoint tensor payloads in `llama_context`-owned device buffers via `LLAMA_STATE_SEQ_FLAGS_ON_DEVICE`. Reduces device-to-host copy overhead, but only one active checkpoint per `seq_id` is safe. |
-| `last_n_tokens_size` | `int` | `64` | Legacy constructor setting retained for serialization compatibility. Configure repetition history with per-request `penalty_last_n`; zero disables it. |
 | `spm_infill` | `bool` | `False` | Use the Suffix/Prefix/Middle order for infill instead of Prefix/Suffix/Middle. |
+
+> **0.4.12 constructor changes**
+>
+> - Remove `last_n_tokens_size`. Set `penalty_last_n` on `sample()`, `generate()`,
+>   `create_completion()`, or `create_chat_completion()` to control repetition
+>   history. Older pickles discard the unused constructor setting.
+> - Omit `mul_mat_q`. The backend selects matrix multiplication kernels.
+> - Remove `draft_model`, including `draft_model=None`. See the
+>   [speculative decoding migration guide](../modules/LlamaSpeculative.md#migrating-to-0412).
 
 ### Runtime Logging Parameters
 
@@ -214,6 +355,184 @@ named parameters from the current signature.
 ---
 
 ## Core Methods
+
+### Model inspection
+
+Use these methods on an open `Llama` instance. All return integers. **Model**
+values describe the loaded GGUF. **Context** values reflect the settings
+resolved when this instance was created.
+
+| Method | Source | Result |
+| --- | --- | --- |
+| `n_ctx()` | Context | Total context capacity in tokens across all sequences. |
+| `n_ctx_seq()` | Context | Capacity in tokens for one sequence. Use this to budget a prompt and its reply. Added in 0.4.6. |
+| `n_spans_max()` | Context | Maximum distinct [pooling or decision spans](../modules/LlamaBatch.md#submission-and-outputs) per physical microbatch. |
+| `state_seq_compat_id()` | Context | 64-bit ID for the sequence state layout and RoPE settings, independent of token history. |
+| `uses_kv_rows()` | Context | Whether the native context is using the fused KV rows path. |
+| `n_ctx_train()` | Model | Training context length in tokens. It can differ from the runtime capacity. |
+| `n_embd()` | Model | Hidden dimension of the model. |
+| `n_embd_inp()` | Model | Input embedding width, including any extra input features. |
+| `n_embd_out()` | Model | Output embedding width, which can differ from the hidden dimension. |
+| `n_embd_nextn()` | Model | Width of one [NextN/MTP hidden state](../modules/LlamaSpeculative.md#lower-level-embedding-processing) in floats. |
+| `n_layer()` | Model | Number of layers excluding NextN prediction layers. |
+| `n_layer_nextn()` | Model | Number of NextN prediction layers declared in the GGUF. |
+| `n_layer_swa()` | Model | Number of layers using sliding-window attention (SWA). |
+| `n_swa()` | Model | Sliding-window size in tokens reported by the native backend. |
+| `n_head()` | Model | Attention head count in the first layer. |
+| `n_head_kv()` | Model | Key/value head count in the first layer. |
+| `n_params()` | Model | Total parameter count, independent of the storage size in bytes. |
+| `n_vocab()` | Model | Number of tokens in the model vocabulary. |
+| `pooling_type()` | Context | Active [pooling mode](../features/embeddings-rerank.md#pooling-modes), such as `LLAMA_POOLING_TYPE_MEAN`. |
+
+Before reusing a sequence across two loaded instances, compare
+`source.state_seq_compat_id() == destination.state_seq_compat_id()`.
+If the IDs differ, evaluate the prompt again. If they match, also verify
+that the model weights and active adapters match.
+
+To inspect a full GGUF without loading weights for inference, use
+`no_alloc=True`. Keep `vocab_only=False` for architecture queries.
+A vocabulary-only load skips layer metadata, so querying the first layer's
+head counts can abort the process.
+
+```python
+from llama_cpp import Llama
+
+llm = Llama(model_path="/path/to/model/model.gguf", no_alloc=True, verbose=False)
+try:
+    print(f"Runtime context: {llm.n_ctx()} total, {llm.n_ctx_seq()} per sequence")
+    print(f"Training context: {llm.n_ctx_train()} tokens")
+    print(f"Hidden size: {llm.n_embd()}")
+    print(f"Embedding widths: {llm.n_embd_inp()} input, {llm.n_embd_out()} output")
+    print(f"Layers: {llm.n_layer()}, NextN: {llm.n_layer_nextn()}")
+    print(f"SWA: {llm.n_layer_swa()} layers, {llm.n_swa()} tokens per window")
+    print(f"First layer: {llm.n_head()} attention heads, {llm.n_head_kv()} KV heads")
+    print(f"Parameters: {llm.n_params():,}, vocabulary: {llm.n_vocab():,}")
+    print(f"Pooling mode: {llm.pooling_type()}")
+finally:
+    llm.close()
+```
+
+For the capacity available to a running application, query its own instance.
+See [context and sequence limits](#n_ctx-and-n_ctx_seq) for how `n_seq_max`
+and `kv_unified` affect the result.
+
+### Tokenization and special tokens
+
+Use `llm.tokenize()` to count tokens or prepare input for `eval()` and
+[`generate()`](#generate). Use `llm.detokenize()` to turn token IDs back
+into bytes. For tokenization alone, load the GGUF with `vocab_only=True`.
+
+| Method | Returns | Usage |
+| --- | --- | --- |
+| `tokenize(text, add_bos=True, special=False)` | `List[int]` | Pass UTF-8 bytes. Use `add_bos=False` to count just the supplied text. |
+| `detokenize(tokens, prev_tokens=None, special=False)` | `bytes` | Pass a list of IDs. Set `special=True` to display special token spellings. |
+| `tokenizer()` | `LlamaTokenizer` | Get a wrapper around the native vocabulary. Its `encode()` and `decode()` helpers work with Python strings. |
+
+With the default tokenizer, two independent options control special tokens.
+
+- **`add_bos`** enables the model's automatic boundary tokens, which can
+  include BOS, EOS or a separator. A defined BOS ID does not guarantee
+  automatic insertion. Disable insertion if the input already includes
+  the required boundaries.
+- **`special`** on input recognizes control markers written in the text.
+  Keep it off for ordinary user text. Enable it for a formatted prompt
+  whose markers should become token IDs. The native wrapper returned by
+  `llm.tokenizer()` defaults to `special=True` in `tokenize()` and `encode()`.
+
+If you supplied `tokenizer=` to the constructor, `llm.tokenize()` and
+`llm.detokenize()` delegate to it. A custom tokenizer may use `prev_tokens`
+for incremental decoding. The default ignores it. `llm.tokenizer()` and
+the ID queries below always use the loaded model's vocabulary.
+
+#### Vocabulary IDs
+
+| Method | Meaning |
+| --- | --- |
+| `token_bos()` | Beginning of sequence (BOS). |
+| `token_eos()` | End of sequence (EOS). |
+| `token_eot()` | End of turn (EOT). May share an ID with EOS. |
+| `token_sep()` | Separator between segments. |
+| `token_nl()` | Newline ID reported by the vocabulary. Some tokenizers fall back to the padding ID. |
+| `token_pad()` | Padding for shorter inputs. |
+| `token_mask()` | Placeholder for masked input. |
+
+These methods return integers. Check for `LLAMA_TOKEN_NULL` (`-1`) before
+using an ID. Zero is valid. Use IDs from the same vocabulary as the model.
+
+#### Count tokens and decode English, Chinese, Japanese and Korean text
+
+```python
+from llama_cpp import LLAMA_TOKEN_NULL, Llama
+
+samples = {
+    "English": "The weather is nice today.",
+    "Chinese": "今天天气很好。",
+    "Japanese": "今日はいい天気です。",
+    "Korean": "오늘은 날씨가 좋아요.",
+}
+
+llm = Llama(model_path="/path/to/model/model.gguf", vocab_only=True, verbose=False)
+try:
+    for language, text in samples.items():
+        raw = text.encode("utf-8")
+        ids = llm.tokenize(raw, add_bos=False)
+        print(language, text)
+        print("Text only:", len(ids), ids)
+        print("With model defaults:", llm.tokenize(raw))
+        print("Decoded:", llm.detokenize(ids).decode("utf-8"))
+
+    pad = llm.token_pad()
+    if pad != LLAMA_TOKEN_NULL:
+        print("Padding ID and spelling:", pad, llm.detokenize([pad], special=True))
+finally:
+    llm.close()
+```
+
+The two token lists can be identical. For a chat request, the text-only
+count excludes the template's role markers and other formatting.
+
+Token counts vary by language and vocabulary. Some tokenizers normalize
+case or spacing, or map unsupported text to an unknown token. A single token can
+contain only part of a UTF-8 character. Decode a complete sequence or use
+an incremental UTF-8 decoder when streaming.
+
+### Static helpers
+
+Call these methods directly on `Llama` without loading a model.
+
+| Method | Returns | Usage |
+| --- | --- | --- |
+| `Llama.logits_to_logprobs(logits, axis=-1)` | `np.ndarray` | Convert logits to log probabilities along the specified axis (the last axis by default). |
+| `Llama.longest_token_prefix(current_ids, new_tokens, verbose=False)` | `int` | Count consecutive matching token IDs from the start of both sequences. |
+
+### `create_decision`
+
+With a SystemOne decision GGUF loaded, pass the input as `state` and a
+dictionary of named questions as `questions`. Each name identifies the
+corresponding entry in `result["answers"]`.
+
+```python
+result = llm.create_decision(
+    state="I was charged twice. Please refund the duplicate.",
+    questions={
+        "refund": {"type": "noul", "instructions": "Is the customer requesting a refund?"}
+    },
+)
+print(result["answers"]["refund"]["noul"])
+```
+
+Use `noul` for the probability that a statement holds, `choice` to select
+an option, or `score` to rate the input against ordered criteria.
+`result["usage"]["input_tokens"]` counts tokens across all evaluated prompts.
+The output token count is zero.
+
+The GGUF metadata selects the scoring head. Missing decision metadata raises
+`NotImplementedError`. The optional `model` keyword sets the response label.
+
+- See [SystemOne decision examples](../../../examples/decision_examples/README.md)
+  for supported models, question formats and batch limits.
+- See [multimodal decisions](../modules/LlamaMultimodal.md#multimodal-decisions)
+  for projector setup with `mmproj_path` and media inputs via `files`, `images` or `audio`.
 
 ### `create_chat_completion`
 
@@ -340,25 +659,65 @@ print(output["choices"][0]["text"])
 
 ### `generate`
 
-A low-level generator yielding token IDs one by one. Highly customizable with sampling parameters, dynamic LoRA mounting, and control vectors.
+This low-level generator takes prompt token IDs and yields one token ID at
+a time. Use a text-generation model loaded as `llm` with `vocab_only=False`
+and `no_alloc=False`. Pass `temp` for temperature. Since `generate()` has
+no `max_tokens` argument, this example uses `islice` to cap the output at
+64 tokens and stops early on any end-of-generation (EOG) token.
 
 ```python
-import llama_cpp
+from contextlib import closing
+from itertools import islice
+from llama_cpp import llama_model_get_vocab, llama_vocab_is_eog
 
-model = llama_cpp.Llama(model_path="models/llama-3-8b.gguf")
-tokens = model.tokenize(b"def fibonacci(n):")
+vocab = llama_model_get_vocab(llm.model)
+prompt = llm.tokenize(b"def fibonacci(n):")
+stream = llm.generate(
+    tokens=prompt,
+    temp=0.2,
+    top_k=40,
+    top_p=0.95,
+    min_p=0.05,
+    repeat_penalty=1.05,
+    penalty_last_n=64,
+    seed=42,
+    reset=True,
+)
 
-for token in model.generate(tokens, top_k=40, top_p=0.95, temp=0.2):
-    print(model.detokenize([token]).decode('utf-8'), end="", flush=True)
+output = []
+with closing(stream):
+    for token in islice(stream, 64):
+        if llama_vocab_is_eog(vocab, token):
+            break
+        output.append(token)
+print(llm.detokenize(output).decode("utf-8", errors="replace"))
 ```
+
+With `reset=True` (default), pass the full prompt so the model can reuse a
+matching cached prefix when available. Use `reset=False` only to append new
+tokens to the current context. For greedy decoding with the settings above,
+set `temp=0.0`. See [sampling parameters](#sampling-parameters-and-precedence)
+for the candidate filters and repetition penalties.
+
+Decode the [collected IDs](#tokenization-and-special-tokens) together.
+If the limit cuts through a UTF-8 character, `errors="replace"` displays
+a replacement character at the end.
 
 ### Sampling parameters and precedence
 
 Pass sampling options per request. `create_completion()`, `__call__()`, and
 `create_chat_completion()` use `temperature`; `generate()` and `sample()` use
-`temp`. Chat handlers must forward the options they support; a custom handler
-can impose additional limits. The OpenAI-compatible server exposes its own
-request schema, not every Python sampling option.
+`temp`. Custom chat handlers decide which options to forward. The server
+accepts `penalty_last_n` on both `/v1/completions` and `/v1/chat/completions`.
+
+In 0.4.12, the built-in text and MTMD chat handlers forward `penalty_last_n`,
+`dynatemp_range`, `dynatemp_exponent`, `min_keep`, and `grammar_lazy` to the
+sampler. For lazy grammar activation, supply a grammar with triggers.
+
+Both handlers also apply `active_loras` and `control_vector` during prefill
+and generation, including media evaluation. Requests with adapters rebuild
+the prompt because a token-only cache key cannot identify the active weights.
+Switching back to the base model also requires a fresh prefill.
 
 | Request parameter | Default | Meaning |
 |---|---|---|
@@ -402,8 +761,23 @@ The internal `LlamaSamplingParams` uses different names for several fields:
 only construct a temporary sampler when none is active. A standalone `sample()`
 call does not populate prompt history automatically.
 
-For text completions, `ignore_eos=True` skips the EOG stop check; it does not
-mask EOG logits. Use `logit_bias` to suppress specific token IDs when needed.
+In the current source, `generate()` uses `llama_sampler_sample()` for live
+target outputs during ordinary generation and speculative verification.
+The native chain reuses its candidate buffer and accepts each token once.
+Python records the token in its history. Grammar constraints, custom samplers
+(including Python logits processors), reasoning budgets, restored logits
+and contexts with backend samplers use separate sampling and acceptance
+steps. Calling `Llama.sample()` alone still selects a token without accepting it.
+
+XTC can skip leading candidates by moving the start of the array. The
+selected index refers to the remaining candidates. When Python manages
+the buffer, it restores the full vocabulary before the next draw or grammar
+retry. Applications using `generate()` need no extra reset.
+
+For text completions, `ignore_eos=True` skips the EOG stop check and leaves
+EOG logits unchanged. Use `logit_bias` to suppress specific token IDs when
+needed. With [`generate()`](#generate), check `llama_vocab_is_eog()` in the
+loop. Continuing past EOG can [change draft acceptance and measured throughput](../modules/LlamaSpeculative.md#stopping-at-eog).
 
 ### `n_ctx()` and `n_ctx_seq()`
 
@@ -547,6 +921,43 @@ Call `abort()` from another thread, such as a timeout timer or UI cancellation
 handler. Do not use one `Llama` instance for concurrent generation requests;
 the abort flags and context state belong to the instance.
 
+### CPU MoE on hybrid processors
+
+`n_threads=8` requests eight threads. The OS can schedule them on performance
+cores (P-cores) or efficiency cores (E-cores) unless you set CPU affinity.
+
+**Tune `n_cpu_moe` for your model and hardware.** It places expert weights
+in the first N model layers on the CPU. Other tensors can stay on the GPU.
+The best split depends on the model architecture, quantization, available
+VRAM, CPU speed and memory bandwidth.
+
+1. Leave `cpu_moe=False` so the layer count takes effect. Try the default
+   `n_cpu_moe=0` if the target, draft and KV cache fit at your intended context size.
+2. Increase N in steps to free VRAM, then test nearby values. Reload the
+   model each time and keep the prompt, GPU offload and draft settings fixed.
+3. Compare time to first token and sustained tokens/s after warm-up. Choose
+   the fastest split for your workload that leaves enough VRAM headroom.
+
+**Native sampling latency.** On an i7-12700KF, each measurement averages
+2,048 draws from the same logits row per model. Only the calling thread
+was pinned. These timings exclude expert computation and draft generation.
+
+| Model | P-core (µs/draw) | E-core (µs/draw) | E-core / P-core |
+| --- | ---: | ---: | ---: |
+| Qwen4-35B-A3B | 194.58 | 423.32 | 2.18× |
+| Gemma 4 E4B | 240.16 | 459.41 | 1.91× |
+
+**Qwen4 MTP example.** We held `n_cpu_moe=16` fixed to compare samplers
+on an RTX 5090 and i7-12700KF. This test did not determine the optimal
+layer count. Across six pairs of 2,048-token runs, native sampling cut
+sampling time from 0.786 to 0.598 s. Total time barely changed
+(23.59 → 23.57 s). Target decode alone took about 18 s.
+
+Compare default scheduling with a P-core set at the same thread count
+and expert placement. Then test adding E-cores and vary `n_threads_batch`
+for prefill and multi-token verification. Memory bandwidth and waits for
+slower workers can limit gains. [Benchmark details](../modules/LlamaSpeculative.md#hybrid-cpus-and-speculative-decoding)
+
 ### External Threadpool Management
 
 `attach_threadpool(threadpool, threadpool_batch=None)` attaches externally
@@ -638,13 +1049,16 @@ The `Llama` class allows you to load multiple LoRAs into VRAM and apply them dyn
 
 3. **Speculative Decoding**:
 
-    New code should pass `SpecConfig` through the `speculative` argument. This enables the stateful begin/draft/process/accept lifecycle, including verification batches, acceptance feedback, recurrent-state rollback, and per-run statistics.
+    Pass a `SpecConfig` or a custom [`LlamaSpecEngine`](../modules/LlamaSpeculative.md#llamaspecengine)
+    through `speculative`. With a configuration, `Llama` creates the engine
+    and sizes the target output buffers automatically.
 
     Current engines use sequence ID `0`. Qwen3.5 image chat supports MTP with
     compatible MTP heads and a matching vision projector. `NGRAM_MAP_K` and
     `NGRAM_MAP_K4V` can consume a completed MTMD prompt handoff; negative media
     IDs remain in history, but proposals stop before the first negative ID.
-    DFlash-family engines receive target-layer captures after each MTMD decode.
+    DFlash-family engines use target-layer captures and skip multi-row media
+    batches pinned to one position.
     Inkling 2 Mini image chat supports both DFlash2 and DSpark with the matching
     projector. See the [configuration and benchmarks](../examples/vision/vision-inkling2.md)
     and [media support boundaries](../modules/LlamaSpeculative.md#native-draft-positions-and-image-batches).
@@ -709,16 +1123,11 @@ The `Llama` class allows you to load multiple LoRAs into VRAM and apply them dyn
     )
     ```
 
-    DFlash, DFlash2, and DSpark require a compatible external draft GGUF. Their
-    effective draft length is limited by the GGUF's trained block size. DFlash2
-    supports explicit `DRAFT_DFLASH2` selection. Generic `DRAFT_DFLASH` uses
-    `llama_model_dflash_variant()` to select any DFlash-family head, including
-    DSpark and LiliCorr; explicit types reject mismatched sidecars.
-    `draft_p_min` filters token probability for DFlash, selector-transition
-    probability for DFlash2, and predicted acceptance confidence for DSpark.
-    DFlash2 reads unmasked selector rows and does not activate backend vocabulary
-    sampling. Benchmark draft length and threshold together; longer blocks only
-    help when their additional accepted tokens outweigh verification cost.
+    Generic `DRAFT_DFLASH` detects the variant from the draft GGUF. Explicit
+    types reject mismatched drafts. Most variants reserve one block position
+    for the anchor. DSpark can use the full block when sampling from the anchor.
+    See [variant limits and thresholds](../modules/LlamaSpeculative.md#variant-detection-and-execution)
+    for DFlash, DFlash2, DSpark and LiliCorr.
 
     **N-gram lookup**
 
@@ -734,9 +1143,13 @@ The `Llama` class allows you to load multiple LoRAs into VRAM and apply them dyn
     )
     ```
 
-    MTP and n-gram draft lengths are independent: draft-family engines use `draft_n_max`, while K/K4V use `ngram_size_m`. The implementation keeps the complete `[last_verified_token, draft...]` verification batch together and limits the effective draft length to `n_batch - 1`. With `ctx_checkpoints=0` on a Hybrid/Recurrent target, the target's native rollback window also caps this length.
+    Model-backed engines use `draft_n_max`. K and K4V use `ngram_size_m`.
+    Both limits are capped at `n_batch - 1` to fit the anchor and proposal
+    in one verification batch. On hybrid or recurrent targets, K and K4V
+    require `ctx_checkpoints > 0`. Model-backed engines can use zero checkpoints
+    when the target has native rollback slots and the draft can follow rollback.
 
-    After a generation, `llm.last_speculative_stats` exposes acceptance, phase timing, checkpoint, rollback, TTFT, and sustained-generation measurements. See [Llama Speculative Decoding](../modules/LlamaSpeculative.md) for configuration details, supported engines, benchmark commands, and the exact meaning of each statistic.
+    After generation, inspect `llm.last_speculative_stats`. See [engine configuration](../modules/LlamaSpeculative.md) and [runtime statistics](../modules/LlamaSpeculative.md#runtime-statistics).
 
 4. **Dynamic LoRA Routing**:
 
@@ -809,16 +1222,16 @@ The `Llama` class allows you to load multiple LoRAs into VRAM and apply them dyn
 
 6.  **Assistant Prefill**:
 
-    `llama-cpp-python` supports **Assistant Prefill** for message continuation
-    through the `assistant_prefill=True` parameter of
-    `create_chat_completion()`.
+    Set `assistant_prefill=True` in `create_chat_completion()` to continue
+    the final assistant message. The default text and MTMD handlers render
+    the preceding history, append the unfinished assistant text, then tokenize
+    the prompt. The original message list stays unchanged. The final message
+    must contain text. If the final role is not `assistant`, the handlers
+    ignore the flag.
 
-    The default chat-format path copies the input message list, removes the last
-    assistant message before rendering the preceding history, and appends that
-    message's text to the formatted prompt. If the list is empty, the final role
-    is not `assistant`, or its content is empty, prefill is ignored (with a
-    warning when verbose logging is enabled). Custom chat handlers may implement
-    different behavior.
+    Leave `add_generation_prompt=True` to let the template insert the assistant
+    header. Set it to `False` if your template supports omitting the header
+    and your prompt already includes it.
 
     ```python
     from llama_cpp import Llama

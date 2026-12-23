@@ -57,13 +57,54 @@ def _required_model_path(variable):
 
 
 def test_native_context_parameter_layouts():
-    from llama_cpp import mtmd_cpp
+    """Compare ctypes layouts and enum values with the checked-out vendor sources."""
+    from llama_cpp import _ggml, mtmd_cpp
 
-    # Check native constructor/helper layouts against the current vendor headers.
+    vendor = Path(__file__).resolve().parents[1] / "vendor/llama.cpp"
+    modules = {"ggml": _ggml, "llama": llama_cpp, "mtmd": mtmd_cpp}
+    sources = {}
+
+    def read_body(path, kind, name):
+        """Read a C enum or struct body, ignoring commented-out declarations."""
+        if path not in sources:
+            source = (vendor / path).read_text(encoding="utf-8")
+            sources[path] = re.sub(r"/\*.*?\*/|//[^\n]*", "", source, flags=re.S)
+        match = re.search(rf"\b{kind}\s+{name}" r"\s*\{([^{}]*)\}", sources[path])
+        assert match, f"Missing {kind} {name} in {path}"
+        return match[1]
+
+    # Preserve explicit IDs and gaps as well as implicitly numbered entries.
+    for header, name, enum_type in (
+        ("ggml/include/ggml.h", "ggml_type", _ggml.GGMLType),
+        ("ggml/include/ggml.h", "ggml_ftype", _ggml.GGMLFType),
+        ("ggml/include/ggml-backend.h", "ggml_backend_buffer_usage", _ggml.GGMLBackendBufferUsage),
+        ("ggml/include/ggml-backend.h", "ggml_backend_dev_type", _ggml.GGMLBackendDevType),
+        ("ggml/include/ggml-backend.h", "ggml_backend_meta_split_axis", _ggml.GGMLBackendMetaSplitAxis),
+        ("include/llama.h", "llama_ftype", llama_cpp.llama_ftype),
+        ("tools/mtmd/mtmd.h", "mtmd_gen_audio_type", mtmd_cpp.mtmd_gen_audio_type),
+        ("tools/mtmd/mtmd.h", "mtmd_video_template", mtmd_cpp.mtmd_video_template),
+        ("tools/mtmd/mtmd-helper.h", "mtmd_helper_media_type", mtmd_cpp.mtmd_helper_media_type),
+    ):
+        body = read_body(header, "enum", name)
+        expected, value = {}, -1
+        for entry in filter(None, map(str.strip, body.split(","))):
+            key, explicit, number = entry.partition("=")
+            value = int(number, 0) if explicit else value + 1
+            expected[key.strip()] = value
+        assert enum_type.__members__ == expected, name
+
+    # ggml_context is opaque in ggml.h. Its layout lives in ggml.c.
     cases = (
+        ("ggml/src/ggml.c", "ggml_context"),
+        ("ggml/include/ggml-alloc.h", "ggml_tallocr"),
+        *(("ggml/include/ggml-backend.h", name) for name in (
+            "ggml_backend_feature", "ggml_backend_meta_split_state", "ggml_backend_graph_copy",
+        )),
         ("include/llama.h", "llama_model_params"),
         ("include/llama.h", "llama_context_params"),
+        ("include/llama.h", "llama_model_probe_data"),
         ("include/llama.h", "llama_model_quantize_params"),
+        ("src/llama-ext.h", "llama_test_moe_cache_borrow_info"),
         ("tools/mtmd/mtmd.h", "mtmd_context_params"),
         *(("tools/mtmd/mtmd.h", name) for name in (
             "mtmd_caps", "mtmd_gen_audio_info", "mtmd_gen_inp", "mtmd_gen_out", "mtmd_gen_state_params",
@@ -75,21 +116,12 @@ def test_native_context_parameter_layouts():
             'mtmd_helper_video_init_params', 'mtmd_helper_init_opt', 'mtmd_helper_media_meta',
         )),
     )
-    for header, name in (("mtmd.h", "mtmd_gen_audio_type"), ("mtmd-helper.h", "mtmd_helper_media_type")):
-        source = (Path(__file__).resolve().parents[1] / "vendor/llama.cpp/tools/mtmd" / header).read_text("utf8")
-        source = re.sub(r"//[^\n]*", "", source)
-        body = re.search(r"enum " + name + r"\s*\{([^}]+)\}", source)[1]
-        expected = [entry.strip() for entry in body.split(",") if entry.strip()]
-        assert list(getattr(mtmd_cpp, name).__members__) == expected
-        assert [int(value) for value in getattr(mtmd_cpp, name)] == list(range(len(expected)))
     for header, name in cases:
-        source = (Path(__file__).resolve().parents[1] / "vendor/llama.cpp" / header).read_text(encoding="utf-8")
-        source = re.sub(r"/\*.*?\*/|//[^\n]*", "", source, flags=re.S)
-        body = re.search(r"\bstruct\s+" + name + r"\s*\{([^{}]*)\}", source, re.S)[1]
+        body = read_body(header, "struct", name)
         scalars = {"uint32_t": ctypes.c_uint32, "int32_t": ctypes.c_int32,
                    "int": ctypes.c_int, "int64_t": ctypes.c_int64, "float": ctypes.c_float, "bool": ctypes.c_bool,
-                   "size_t": ctypes.c_size_t, "llama_seq_id": ctypes.c_int32}
-        pointers = {"ggml_backend_sched_eval_callback", "ggml_abort_callback",
+                   "double": ctypes.c_double, "size_t": ctypes.c_size_t, "llama_seq_id": ctypes.c_int32}
+        pointers = {"ggml_backend_sched_eval_callback", "ggml_abort_callback", "ggml_backend_buffer_t",
                     "mtmd_progress_callback", "ggml_backend_dev_t", "llama_progress_callback"}
         scalars['struct mtmd_helper_video_init_params'] = mtmd_cpp.mtmd_helper_video_init_params
         # Function-pointer fields have pointer storage; their signatures are checked separately.
@@ -98,7 +130,7 @@ def test_native_context_parameter_layouts():
         for declaration in body.split(";"):
             if not declaration.strip():
                 continue
-            match = re.fullmatch(r"\s*(.*?)\s+(\w+)\s*", declaration)
+            match = re.fullmatch(r"\s*(.*?)\s+(\w+)\s*(?:\[([^]]+)\])?\s*", declaration)
             assert match, f"Unsupported vendor declaration: {declaration}"
             c_type, field = " ".join(match[1].split()), match[2]
             if "*" in c_type or c_type in pointers:
@@ -108,15 +140,29 @@ def test_native_context_parameter_layouts():
             else:
                 assert c_type in scalars, f"Unsupported vendor field type: {c_type}"
                 field_type = scalars[c_type]
+            if match[3]:
+                # Fixed arrays may use a product of literals and header constants.
+                count = 1
+                for factor in map(str.strip, match[3].split("*")):
+                    if not factor.isdecimal():
+                        define = re.search(rf"^#define\s+{factor}\s+(\d+)\b", sources[header], re.M)
+                        assert define, f"Unknown array bound: {factor}"
+                        factor = define[1]
+                    count *= int(factor)
+                field_type *= count
             fields.append((field, field_type))
         expected = type("VendorParams", (ctypes.Structure,), {"_fields_": fields})
-        actual = getattr(llama_cpp if name.startswith("llama_") else mtmd_cpp, name)
+        module = modules[name.partition("_")[0]]
+        actual = getattr(module, name)
+        if not hasattr(actual, "_fields_"):  # A C struct tag may also name a function.
+            actual = getattr(module, name + "_t")
         assert [field for field, _ in actual._fields_] == [field for field, _ in fields], name
         assert (ctypes.sizeof(actual), ctypes.alignment(actual)) == (ctypes.sizeof(expected), ctypes.alignment(expected)), name
         for (field, actual_type), (_, expected_type) in zip(actual._fields_, fields):
             assert getattr(actual, field).offset == getattr(expected, field).offset, (name, field)
-            if expected_type is ctypes.c_bool:
-                assert actual_type is ctypes.c_bool, (name, field)
+            # Pointer declarations may use typed handles or callbacks. Preserve scalar signedness.
+            if expected_type is not ctypes.c_void_p:
+                assert actual_type is expected_type, (name, field)
             assert (ctypes.sizeof(actual_type), ctypes.alignment(actual_type)) == (ctypes.sizeof(expected_type), ctypes.alignment(expected_type)), (name, field)
 
 
@@ -140,7 +186,7 @@ def test_moe_cache_cpu_share_validation_and_restore(monkeypatch):
             with pytest.raises(RuntimeError, match="model load boundary"):
                 model.__init__(MODEL, moe_cache_size=1024, moe_cache_cpu_share=share, verbose=False)
             assert model.context_params.moe_cache_cpu_share == pytest.approx(share)
-            model.chat_format = model.chat_handler = model.draft_model = model.speculative_config = None
+            model.chat_format = model.chat_handler = model.speculative_config = None
             state = model.__getstate__()
         assert state["moe_cache_cpu_share"] == pytest.approx(share)
 
@@ -219,27 +265,92 @@ def test_model_shards_survive_constructor_settings_roundtrip():
         assert restored.model_shards == (MODEL, MODEL)
 
 
+def test_model_load_mode_and_context_queries():
+    from llama_cpp import _ggml
+
+    quant = llama_cpp.llama_model_quantize_default_params()
+    assert not quant.dkl_probes
+    tensor = _ggml.ggml_tensor()
+    types = _ggml.GGMLType
+    for width, expected in ((256, types.GGML_TYPE_Q4_K), (97, types.GGML_TYPE_F16)):
+        tensor.ne[0] = width
+        assert llama_cpp.llama_quant_get_fallback_type(ctypes.byref(tensor), types.GGML_TYPE_Q4_K) == expected
+
+    mode = llama_cpp.llama_load_mode
+    params = llama_cpp.llama_model_default_params()
+    read_mode = ctypes.CFUNCTYPE(ctypes.c_int, llama_cpp.llama_model_params)(lambda p: p.load_mode)
+    for requested in mode:
+        params.load_mode = requested
+        params.no_alloc = True
+        assert read_mode(params) == mode.LLAMA_LOAD_MODE_NONE
+        params.no_alloc = False
+        assert read_mode(params) == requested
+    with closing(llama_cpp.Llama(MODEL, vocab_only=True, n_ctx=64, no_alloc=True, verbose=False)) as model:
+        state = model.__getstate__()
+        assert state["no_alloc"] and state["load_mode"] == mode.LLAMA_LOAD_MODE_NONE
+        assert model.n_layer_swa() == model._model.n_layer_swa() == llama_cpp.llama_model_n_layer_swa(model.model)
+        assert model.n_embd_nextn() == model._model.n_embd_nextn() == llama_cpp.llama_model_n_embd_nextn(model.model)
+        assert model.uses_kv_rows() is model._ctx.uses_kv_rows() is llama_cpp.llama_uses_kv_rows(model.ctx)
+        assert model.n_spans_max() == model._ctx.n_spans_max() == llama_cpp.llama_n_spans_max(model.ctx) > 0
+        assert model.state_seq_compat_id() == model._ctx.state_seq_compat_id() == llama_cpp.llama_state_seq_compat_id(model.ctx)
+        # A vocabulary-only model has no lazy weights or cached experts.
+        dev = _ggml.ggml_backend_dev_by_type(_ggml.GGMLBackendDevType.GGML_BACKEND_DEVICE_TYPE_CPU)
+        assert dev and llama_cpp.llama_get_memory_available() >= 0
+        assert llama_cpp.llama_model_lazy_size(model.model) == 0
+        assert llama_cpp.llama_model_moe_cache_borrow_n_tokens(model.model, dev) == 0
+        assert llama_cpp.llama_get_moe_cache_borrow_size(model.ctx, dev) == 0
+        assert isinstance(llama_cpp.llama_get_compute_shareable(model.ctx), bool)
+    with closing(llama_cpp.Llama(**dict(state, no_alloc=False, load_mode=mode.LLAMA_LOAD_MODE_MMAP))) as model:
+        assert model.model_params.load_mode == mode.LLAMA_LOAD_MODE_MMAP
+
+
 def test_constructor_preserves_zero_seed():
     with closing(llama_cpp.Llama(MODEL, vocab_only=True, n_ctx=64, seed=0, verbose=False)) as model:
         assert model.__getstate__()["seed"] == 0
 
 
-def test_pickle_preserves_embeddings_and_n_keep():
+def test_pickle_preserves_embeddings_n_keep_and_speculative_config():
+    from llama_cpp.llama_speculative import SpecConfig, SpeculativeType
+
+    config = SpecConfig(spec_type=SpeculativeType.NGRAM_MAP_K, ngram_size_m=4)
     with closing(llama_cpp.Llama(MODEL, vocab_only=True, n_ctx=64, embeddings=True,
-                                 n_keep=17, verbose=False)) as model:
+                                 n_keep=17, speculative=config, verbose=False)) as model:
+        removed = {"draft_model", "last_n_tokens_size", "mul_mat_q", "use_mmap", "use_mlock", "use_direct_io"}
+        assert removed.isdisjoint(model.__getstate__())
         payload = pickle.dumps(model)
     with closing(pickle.loads(payload)) as restored:
         assert restored.context_params.embeddings
         assert restored.n_keep == 17
+        assert restored.speculative_config == config
+        assert restored.speculative is not None
 
 
-@pytest.mark.parametrize("settings, expected", [
-    ({"embedding": True}, True),
-    ({"embedding": True, "embeddings": False}, False),
-])
-def test_restore_legacy_embedding_setting(settings, expected):
+def test_removed_constructor_options_are_not_silently_ignored():
+    for name, value, hint in (
+        ("draft_model", None, "speculative"), ("draft_model", Mock(), "speculative"),
+        ("use_mmap", False, "load_mode"), ("use_direct_io", True, "load_mode"),
+        ("use_mlock", True, "load_mode"), ("last_n_tokens_size", 64, "penalty_last_n"),
+        ("mul_mat_q", False, "backend"),
+    ):
+        with pytest.raises(TypeError, match=f"{name}.*{hint}"):
+            llama_cpp.Llama(MODEL, **{name: value})
     with closing(object.__new__(llama_cpp.Llama)) as model:
-        model.__setstate__(dict(model_path=MODEL, vocab_only=True, n_ctx=64, verbose=False, **settings))
+        with pytest.raises(TypeError, match="draft_model.*speculative"):
+            model.__setstate__(dict(model_path=MODEL, draft_model=Mock()))
+
+
+@pytest.mark.parametrize("settings, expected, mode", [
+    ({"embedding": True, "draft_model": None, "use_mmap": True, "use_mlock": True},
+     True, llama_cpp.llama_load_mode.LLAMA_LOAD_MODE_MMAP_MLOCK),
+    ({"embedding": True, "embeddings": False, "use_direct_io": True,
+      "load_mode": llama_cpp.llama_load_mode.LLAMA_LOAD_MODE_NONE},
+     False, llama_cpp.llama_load_mode.LLAMA_LOAD_MODE_NONE),
+])
+def test_restore_legacy_constructor_settings(settings, expected, mode):
+    with closing(object.__new__(llama_cpp.Llama)) as model:
+        model.__setstate__(dict(model_path=MODEL, vocab_only=True, n_ctx=64, verbose=False,
+                                last_n_tokens_size=128, mul_mat_q=True, **settings))
+        assert model.model_params.load_mode == mode
         assert model.context_params.embeddings == expected
         assert model.n_keep == 256
 
@@ -336,7 +447,7 @@ def test_sampling_suppression_and_bias_match_native_chain(sampling_model, suppre
             reference.add_dist(42)
         lib.llama_sampler_apply(reference.sampler, ctypes.byref(native.candidates))
     expected = native.candidates_data[:native.candidates.size]
-    token = int(expected["id"][native.candidates.selected])
+    token = native.candidates.data[native.candidates.selected].id
     assert token not in suppressed
     context = SimpleNamespace(
         get_sampled_token_ith=lambda _: lib.LLAMA_TOKEN_NULL,
@@ -400,7 +511,7 @@ def test_sampling_modes_match_native_selection(sampling_model):
                     expected = internals.LlamaTokenDataArray(n_vocab=32)
                     expected.copy_logits(logits)
                     lib.llama_sampler_apply(reference.sampler, ctypes.byref(expected.candidates))
-                    token = int(expected._id_view[expected.candidates.selected])
+                    token = expected.candidates.data[expected.candidates.selected].id
                     assert sampler.sample(SimpleNamespace(), logits=logits) == token, mode
                     actual = sampler._cur_p
                     assert actual.candidates.size == expected.candidates.size, mode
@@ -426,12 +537,29 @@ def test_sampling_suppression_survives_grammar_resampling(sampling_model, gramma
     np.testing.assert_array_equal(logits, np.arange(32, dtype=np.float32))
 
 
+def test_sampling_xtc_reuses_full_vocabulary(sampling_model):
+    params = internals.LlamaSamplingParams(
+        temp=0.0, xtc_probability=1.0, xtc_threshold=0.15, min_keep=1,
+        samplers=[internals.CommonSamplerType.XTC],
+    )
+    logits = np.full(32, -np.inf, dtype=np.float32)
+    logits[:3] = [2.0, 1.9, 1.8]  # XTC skips the first two candidates.
+    with closing(internals.LlamaSamplingContext(params, sampling_model)) as sampler:
+        for offset in (0, 1):
+            token = sampler.sample_and_accept(SimpleNamespace(), logits=np.roll(logits, offset))
+            assert token == offset + 2
+            assert sampler._cur_p.candidates.size == 30
+        assert list(sampler.prev) == [2, 3]
+
+
 def test_sampling_backend_selected_token_skips_cpu_suppression(sampling_model):
-    context = SimpleNamespace(get_sampled_token_ith=lambda _: 31,
+    context = SimpleNamespace(_sampler_refs={0: object()}, get_sampled_token_ith=lambda _: 31,
                               get_logits_ith=Mock(side_effect=AssertionError("CPU fallback is not allowed")))
     params = internals.LlamaSamplingParams(samplers=[internals.CommonSamplerType.TOP_K])
     with closing(internals.LlamaSamplingContext(params, sampling_model)) as sampler:
-        assert sampler.sample(context) == 31
+        assert sampler.sample_and_accept(context) == 31
+        assert list(sampler.prev) == [31]
+        assert llama_cpp.llama_perf_sampler(sampler.sampler_chain.sampler).n_sample == 1
         assert sampler._cur_p is None
     context.get_logits_ith.assert_not_called()
 
@@ -567,6 +695,7 @@ def runtime_context(monkeypatch):
     monkeypatch.setattr(internals.llama_cpp, "llama_free", Mock())
     monkeypatch.setattr(internals.llama_cpp, "llama_n_batch", lambda _: 3)
     monkeypatch.setattr(internals.llama_cpp, "llama_n_ubatch", lambda _: 3)
+    monkeypatch.setattr(internals.llama_cpp, "llama_n_spans_max", lambda _: 3)
     monkeypatch.setattr(internals.llama_cpp, "llama_get_causal_attn", lambda _: True)
     monkeypatch.setattr(internals.llama_cpp, "llama_get_memory", lambda _: None)
     monkeypatch.setattr(internals.llama_cpp, "llama_n_seq_max", lambda _: 2)
@@ -576,6 +705,26 @@ def runtime_context(monkeypatch):
         ctx.ctx = None
         ctx._batch_ext_refs = []
         ctx._checkpoint_caches = []
+
+
+def test_nextn_device_row_bounds_and_width(runtime_context, monkeypatch):
+    ctx = runtime_context
+    ctx.model.n_embd_out, ctx.model.n_embd_nextn = lambda: 2, lambda: 8
+    read, write = Mock(return_value=True), Mock(return_value=True)
+    monkeypatch.setattr(internals.llama_cpp, "llama_get_embeddings_nextn_rows", read)
+    monkeypatch.setattr(internals.llama_cpp, "llama_set_embeddings_nextn_rows", write)
+
+    # The last two rows are reserved for the two sequences' pending states.
+    rows = ctx.get_embeddings_nextn_rows(ctx.n_batch(), 2)
+    assert rows.shape == (2, 8) and rows.dtype == np.float32
+    ctx.set_embeddings_nextn_rows(ctx.n_batch(), rows)
+    with pytest.raises(ValueError, match="n_embd_nextn"):
+        ctx.set_embeddings_nextn_rows(0, rows[:, :2])
+    with pytest.raises(ValueError):
+        ctx.get_embeddings_nextn_rows(0, 1 << 64)
+    with pytest.raises(ValueError):
+        ctx.set_embeddings_nextn_rows(ctx.n_batch() + 1, rows)
+    assert read.call_count == write.call_count == 1
 
 
 @pytest.fixture
@@ -823,7 +972,7 @@ def test_sampler_change_failure_tracks_native_ownership(runtime_context, monkeyp
 
 def test_closed_context_rejected_before_native_call(runtime_context, monkeypatch):
     runtime_context.close()
-    getters = ("n_ctx", "n_ctx_seq", "n_batch", "n_ubatch", "n_seq_max", "n_rs_seq",
+    getters = ("n_ctx", "n_ctx_seq", "n_batch", "n_ubatch", "n_spans_max", "n_seq_max", "n_rs_seq",
                "pooling_type", "n_threads", "n_threads_batch", "get_causal_attn")
     for method, args, native in (
         *((name, (), f"llama_{name}") for name in getters),
@@ -1116,6 +1265,13 @@ def test_pool_span_layout_and_microbatch_limits_apply_to_selected_range(batch_ru
     r.batch.set_pool_span(1, 12)
     with pytest.raises(ValueError, match="sequence IDs"):
         r.batch.render()
+    monkeypatch.setattr(lib, "llama_n_spans_max", lambda _: 1)
+    r.batch.set_pool_span(2, 99)
+    with pytest.raises(ValueError, match="n_spans_max=1"):
+        r.context.decode(r.batch)
+    assert not r.calls and not r.rows
+    assert r.context.decode(r.batch, count=2) == 0
+    r.batch.set_pool_span(1, 0)
     monkeypatch.setattr(lib, "llama_n_ubatch", lambda _: 2)
     with pytest.raises(ValueError, match="n_ubatch"):
         r.batch.render()
@@ -1438,7 +1594,7 @@ def test_runtime_init_failure_releases_only_owned_native_handles(runtime_context
         sampler = SimpleNamespace(close=free)
         candidates = Mock()
         monkeypatch.setattr(internals, 'LlamaTokenDataArray', candidates)
-        monkeypatch.setattr(internals, 'LlamaSampler', lambda: sampler)
+        monkeypatch.setattr(internals, 'LlamaSampler', lambda *, no_perf: sampler)
         monkeypatch.setattr(internals.llama_cpp, 'llama_model_get_vocab', lambda _: object())
         monkeypatch.setattr(internals.LlamaSamplingContext, '_build_sampler_chain', Mock(side_effect=RuntimeError('sampler chain build failed')))
         context = internals.LlamaSamplingContext.__new__(internals.LlamaSamplingContext)
@@ -1925,7 +2081,7 @@ def test_recurrent_rollback_tail_must_fit_microbatch(mtp_runtime):
 @pytest.mark.parametrize("input_kind", ["token", "embedding"])
 def test_extended_state_batch_matches_native_mtp(mtp_runtime, input_kind):
     model, draft = mtp_runtime
-    width = model._model.n_embd_out()
+    width = model.n_embd_nextn()
     rng = np.random.default_rng(42)
     hidden = rng.normal(0, 0.1, width).astype(np.float32)
     token = model.tokenize(b"Hello", add_bos=True)[0]
@@ -2127,6 +2283,14 @@ def test_sampling_history_windows_use_runtime_context(completion_model, monkeypa
     model = completion_model
     calls = []
     native_context = internals.LlamaSamplingContext
+    native_init = llama_cpp.llama_sampler_chain_init
+    timings = []
+
+    def init_chain(params):
+        timings.append(params.no_perf)
+        return native_init(params)
+
+    monkeypatch.setattr(internals.llama_cpp, "llama_sampler_chain_init", init_chain)
 
     def record(params, native_model):
         calls.append((params.penalty_last_n, params.dry_penalty_last_n))
@@ -2139,13 +2303,19 @@ def test_sampling_history_windows_use_runtime_context(completion_model, monkeypa
         model._sampling_ctx = None
     model.eval(tokens)
     for window in (0, -1):
+        monkeypatch.setattr(model.context_params, "no_perf", window == -1)
         options = dict(penalty_last_n=window, dry_penalty_last_n=window,
                        repeat_penalty=1.2, dry_multiplier=0.4, dry_seq_breakers=[])
         assert 0 <= model.sample(**options) < model.n_vocab()
         with closing(model.generate(tokens, **options)) as generation:
-            assert 0 <= next(generation) < model.n_vocab()
+            token = next(generation)
+            assert 0 <= token < model.n_vocab()
+            sampler = model._sampling_ctx
+            assert sampler._cur_p is None and list(sampler.prev) == [token]
+            assert llama_cpp.llama_perf_sampler(sampler.sampler_chain.sampler).n_sample == 1
         model._sampling_ctx.close()
         model._sampling_ctx = None
+    assert timings == [False, False, True, True]
     assert calls == [(0, 0), (0, 0), (model.n_ctx_seq(), model.n_ctx_seq()),
                      (model.n_ctx_seq(), model.n_ctx_seq())]
 

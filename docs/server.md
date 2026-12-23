@@ -44,6 +44,11 @@ CLI option is `--load_mode`, the environment variable is `LOAD_MODE`, and a
 multi-model JSON configuration can set `"load_mode"` for each model.
 `use_mmap`, `use_direct_io`, and `use_mlock` are no longer server settings.
 
+> **Upgrading to 0.4.12** — Remove `--mul_mat_q` and `--last_n_tokens_size`
+> from launch commands and the corresponding keys from model configuration
+> files. Neither option affected inference. The backend selects matrix
+> multiplication kernels automatically.
+
 | Value | Mode | Description |
 |---:|---|---|
 | `-1` | `LLAMA_LOAD_MODE_AUTO` | Default. Let llama.cpp choose from device capabilities: mmap where supported, ordinary loading otherwise. |
@@ -58,6 +63,15 @@ For example, start the server with memory mapping plus memory locking:
 ```bash
 python3 -m llama_cpp.server --model <model_path> --load_mode 3
 ```
+
+## Repetition history
+
+Starting in 0.4.12, both `/v1/completions` and `/v1/chat/completions` accept
+`penalty_last_n` in the JSON request body. It controls how many recent tokens
+count toward repetition, frequency, and presence penalties. The default is
+`64`. Use `0` to disable these penalties or `-1` to use the full per-sequence
+context. Values below `-1` return HTTP 422. Set the penalty strength separately
+with `repeat_penalty`, `frequency_penalty`, or `presence_penalty`.
 
 ## Guides
 

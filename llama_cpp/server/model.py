@@ -264,10 +264,12 @@ class LlamaProxy:
                 settings.hf_pretrained_model_name_or_path
             )
 
-        draft_model = None
+        speculative = None
         if settings.draft_model is not None:
-            draft_model = llama_speculative.LlamaPromptLookupDecoding(
-                num_pred_tokens=settings.draft_model_num_pred_tokens
+            speculative = llama_speculative.SpecConfig(
+                spec_type=llama_speculative.SpeculativeType.from_str(settings.draft_model),
+                ngram_size_n=3,
+                ngram_size_m=settings.draft_model_num_pred_tokens,
             )
 
         kv_overrides: Optional[Dict[str, Union[bool, int, float, str]]] = None
@@ -337,7 +339,6 @@ class LlamaProxy:
             yarn_beta_fast=settings.yarn_beta_fast,
             yarn_beta_slow=settings.yarn_beta_slow,
             yarn_orig_ctx=settings.yarn_orig_ctx,
-            mul_mat_q=settings.mul_mat_q,
             logits_all=settings.logits_all,
             embeddings=settings.embeddings,
             offload_kqv=settings.offload_kqv,
@@ -345,15 +346,13 @@ class LlamaProxy:
             op_offload=settings.op_offload,
             swa_full=settings.swa_full,
             kv_unified=settings.kv_unified,
-            # Sampling Params
-            last_n_tokens_size=settings.last_n_tokens_size,
             # Backend Params
             numa=settings.numa,
             # Chat Format Params
             chat_format=settings.chat_format,
             chat_handler=chat_handler,
             # Speculative Decoding
-            draft_model=draft_model,
+            speculative=speculative,
             # KV Cache Quantization
             type_k=settings.type_k,
             type_v=settings.type_v,

@@ -123,16 +123,17 @@ class ModelSettings(BaseSettings):
     yarn_beta_fast: float = Field(default=32.0)
     yarn_beta_slow: float = Field(default=1.0)
     yarn_orig_ctx: int = Field(default=0)
-    mul_mat_q: bool = Field(
-        default=True, description="if true, use experimental mul_mat_q kernels"
-    )
     logits_all: bool = Field(default=True, description="Whether to return logits.")
     embeddings: bool = Field(default=False, description="Whether to use embeddings.")
     offload_kqv: bool = Field(
         default=True, description="Whether to offload kqv to the GPU."
     )
     no_perf: bool = Field(
-        default=False, description="measure performance timings"
+        default=False,
+        description=(
+            "Disable native prefill, decode, and sampler timing. Token counts remain "
+            "available. Use verbose to control logging separately."
+        ),
     )
     op_offload: bool = Field(
         default=True, description="Whether to offload host tensor operations to device"
@@ -142,12 +143,6 @@ class ModelSettings(BaseSettings):
     )
     kv_unified: bool = Field(
         default=True, description="enable single unified KV buffer for the KV cache of all sequences"
-    )
-    # Sampling Params
-    last_n_tokens_size: int = Field(
-        default=64,
-        ge=0,
-        description="Last n tokens to keep for repeat penalty calculation.",
     )
     # Backend Params
     numa: Union[bool, int] = Field(
@@ -191,13 +186,14 @@ class ModelSettings(BaseSettings):
         description="The model repo id to use for the HuggingFace tokenizer model.",
     )
     # Speculative Decoding
-    draft_model: Optional[str] = Field(
+    draft_model: Optional[Literal["ngram-map-k"]] = Field(
         default=None,
-        description="Method to use for speculative decoding. One of (prompt-lookup-decoding).",
+        description="Use ngram-map-k for stateful lookup with a fixed three-token key.",
     )
     draft_model_num_pred_tokens: int = Field(
         default=10,
-        description="Number of tokens to predict using the draft model.",
+        ge=1,
+        description="Maximum number of tokens proposed by ngram-map-k.",
     )
     # MoE Expert Cache
     moe_cache_size: int = Field(

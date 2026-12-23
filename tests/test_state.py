@@ -67,7 +67,9 @@ def _state_model(monkeypatch):
     llm._restored_logits = None
     llm._state_compatibility = lambda: {"model": "same"}
     native_logits = np.array([0, 4, 1], dtype=np.single)
+    llm.context_params = SimpleNamespace(no_perf=False)
     llm._ctx = SimpleNamespace(
+        has_active_adapters=lambda: False,
         ctx=object(), memory_clear=Mock(), synchronize=Mock(), n_ctx=lambda: 8,
         set_state_data=lambda buf, size: lib.llama_state_set_data(llm._ctx.ctx, buf, size),
         get_logits_ith=lambda idx: native_logits.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
@@ -94,7 +96,6 @@ def generation_model(model, monkeypatch):
     llm._model = object()
     llm._abort_event = threading.Event()
     llm._active_speculative_phase_stats = None
-    llm.draft_model = None
     llm.eval_calls = []
 
     def evaluate(tokens, **kwargs):
@@ -110,7 +111,7 @@ def generation_model(model, monkeypatch):
 
     llm.eval = evaluate
     monkeypatch.setattr("llama_cpp.llama.LlamaSamplingContext", lambda *args: SimpleNamespace(
-        sample=lambda *args, **kwargs: 1, accept=lambda *args: None, close=lambda: None,
+        sample_and_accept=lambda *args, **kwargs: 1, close=lambda: None,
     ))
     return llm, native_logits
 
@@ -210,7 +211,7 @@ def test_disabled_hybrid_fast_path_refreshes_scores_for_hooks(
             data = [SimpleNamespace(id=i, logit=0.0) for i in range(3)]
             params.custom_samplers[0](SimpleNamespace(size=3, data=data))
             return max(data, key=lambda item: item.logit).id
-        return SimpleNamespace(sample=sample, accept=lambda *args: None, close=lambda: None)
+        return SimpleNamespace(sample_and_accept=sample, close=lambda: None)
 
     monkeypatch.setattr("llama_cpp.llama.LlamaSamplingContext", sampling_context)
     hooks = ({"logits_processor": processor} if hook == "processor" else

@@ -2,7 +2,7 @@
 title: Llama Multimodal
 module_name: llama_cpp.llama_multimodal
 source_file: llama_cpp/llama_multimodal.py
-last_updated: 2026-12-03
+last_updated: 2026-12-18
 version_target: "latest"
 ---
 
@@ -13,12 +13,8 @@ video. Choose a handler supported by the model, pass it as `chat_handler`, and
 submit media through `create_chat_completion`. Native libraries must match the
 checked-out vendor API.
 
-For a GGUF with decision type `cloudflare-clef-omni`, load the matching projector
-with `Llama(model_path=..., mmproj_path=...)` and call
-`create_decision(state, questions, images=[image_url], audio=[audio_url])`.
-Supply base64 data URLs. Clef Omni scores all questions in one pass, with images
-before audio and the input order preserved within each kind. The full prompt
-including projected media must fit in `n_ubatch`. Video files are unsupported.
+For SystemOne models that score questions about media, see
+[multimodal decisions](#multimodal-decisions).
 
 ## MTMDBaseHandler
 
@@ -54,13 +50,14 @@ cannot add a modality that the model does not implement.
 | --- | --- |
 | `mmproj_path` | Matching multimodal projector GGUF. |
 | `use_gpu`, `flash_attn` | Projector execution; `flash_attn=None/True/False` selects auto/on/off independently of backbone settings. |
-| `image_min_tokens`, `image_max_tokens` | Resolution/token limits for projectors that support them. |
+| `image_min_tokens`, `image_max_tokens` | [Per-image visual token limits](#image-resolution-and-visual-tokens) for supported projectors. Both default to `-1`. |
 | `batch_max_tokens` | MTMD batch token budget. |
 | `video_fps_target` | Requested frame rate; a model's recommended rate can take precedence. |
 | `video_timestamp_interval_ms` | Timestamp interval; nonpositive disables interval timestamps. Model-specific video layouts may still emit their own timestamps. |
 | `video_no_soundtrack` | Handler default for video audio. Set to `True` to decode frames only. |
 | `video_ffmpeg_bin_dir` | Directory containing ffmpeg and ffprobe; otherwise use PATH. |
 | `video_decoder` | Application-defined decoder table; see [custom video decoders](#custom-video-decoders). |
+| `mtmd_helper_init_opt` | [Native media defaults](MTMDCppBindings.md#media-decoding-options). Supply this object on its own or configure individual `video_*` constructor options. |
 
 For ordinary videos, include `{"type": "video", "video": "/path/to/video.mp4"}`
 in message content and install ffmpeg/ffprobe with an MTMD_VIDEO-enabled library.
@@ -75,6 +72,62 @@ same GGUF. Create a separate handler for each model instance.
 
 Keep the pair open until the response stream finishes. Use one pair per
 concurrent generation and close a manually created handler before its model.
+
+### Image inputs
+
+Starting with 0.4.11, MTMD uses Wuffs in place of `stb_image`. The input
+path determines which decoder sees the original file.
+
+| Input | Processing |
+| --- | --- |
+| Default chat `image_url` | Pillow opens the image, composites transparency onto a light or dark background when needed, and sends RGB JPEG bytes to MTMD. |
+| `tokenize()`, `tokenize_parts()` or image-capable `create_decision()` | MTMD receives the original encoded image. Wuffs reads JPEG, PNG, GIF, BMP, TGA and binary PPM/PGM. WebP goes through the [video decoder](MTMDCppBindings.md#media-decoding-options) as a single frame. |
+
+For example, a WebP file that Pillow can open works in chat without FFmpeg.
+Passing the same WebP bytes directly to MTMD requires a video decoder.
+Convert unsupported formats such as PSD or HDR to PNG or JPEG before direct
+input. Changing the MIME type or file extension alone leaves the encoded
+bytes unchanged.
+
+### Image resolution and visual tokens
+
+Leave `image_max_tokens=-1` for ordinary image chat. MTMD uses the
+[projector defaults](../../../vendor/llama.cpp/tools/mtmd/mtmd-model.cpp)
+and any applicable GGUF limits. A smaller model limit can reduce the budget.
+Increasing `n_ctx` alone leaves image resolution unchanged.
+
+| Model or vision projector | Default maximum visual tokens per still image |
+| --- | ---: |
+| Qwen2-VL, Qwen2.5-VL, Qwen3-VL and Qwen3.5 with a Qwen3-VL projector | 2,116 |
+| GLM-4V | 2,116 |
+| Kimi-VL | 1,024 |
+| Gemma 4 (standard and unified vision projectors) | 280 |
+
+Qwen-VL [resizes the image](../../../vendor/llama.cpp/tools/mtmd/mtmd-image.cpp)
+to fit the pixel budget, preserving the aspect ratio as closely as the patch
+grid allows. Large images shrink. Small images may grow to meet
+`image_min_tokens`. The maximum applies to the whole grid, so a wide image
+can use more than 46 columns and fewer than 46 rows.
+
+For example, Qwen3.5-0.8B merges 2 × 2 patches of 16 × 16 pixels into one
+visual token. Its default budget covers up to `2,116 × 32 × 32` pixels.
+These measurements exclude text and image boundary tokens.
+
+| Original image | Default size and tokens | With `image_max_tokens=4096` |
+| --- | --- | --- |
+| 1920 × 1080 | 1920 × 1088 (2,040) | 1920 × 1088 (2,040) |
+| 2048 × 2048 | 1472 × 1472 (2,116) | 2048 × 2048 (4,096) |
+| 3840 × 2160 | 1952 × 1088 (2,074) | 2720 × 1536 (4,080) |
+
+**OCR and high-resolution images.** If small text becomes unreadable after
+resizing, try `image_max_tokens=4096` in the [chat handler constructor](#image-chat)
+on a projector that supports it. For a dense page or screenshot, crop the
+relevant region first. Tiled models such as [MiniCPM-OCR](#genericmtmdchathandler)
+use their own slicing rules.
+
+Higher limits can increase memory use and encoding time. For multiple images
+or limited memory, try a lower cap such as `1024` on Qwen-VL and leave room
+in the context for all images, the prompt and the reply.
 
 ### Tokenize and encode
 
@@ -91,15 +144,29 @@ and `parse_special=True`. Call `encode` inside the request scope. Use
 `tokenize_parts` for custom feature consumers when the model's runtime media
 marker is not yet known; a model-bound handler exposes it as `handler.media_marker`.
 
+`tokenize()` checks that each media item has one marker. In `tokenize_parts()`,
+markers in text are literal. Code `1` indicates invalid input for the selected
+entry point. Code `2` can indicate a preprocessing failure. Check the media
+and projector, and try a longer clip if the audio is very short.
+
 Both methods accept images and audio by default. For video, pass
 `allow_video=True` on that call. The handler needs a video-capable projector
 and an available decoder. MTMD expands the encoded video into the frames,
 timing information and optional audio supported by the model.
 
-The request keyword `video_no_soundtrack` inherits the handler configuration
-when omitted or set to `None`. Pass `True` for frames only, or `False` to
-include the soundtrack when the model and decoder support it. Video input
-still requires `allow_video=True` with either soundtrack setting.
+Both methods accept these optional boolean keywords. Omit a keyword or pass
+`None` to inherit the handler setting. An explicit value applies only to the
+current request, even if decoding fails.
+
+| Request keyword | `True` | `False` (native default) |
+| --- | --- | --- |
+| `video_no_soundtrack` | Decode frames only. | Include the soundtrack when supported. |
+| `video_no_pixel_aspect` | Use stored dimensions after rotation, if known. | Use display dimensions with pixel aspect correction. |
+| `audio_resample_sinc` | Resample standalone audio with a windowed sinc filter. | Use linear resampling. |
+
+For persistent pixel aspect or resampling settings, pass `mtmd_helper_init_opt`
+to the constructor. The chat cache distinguishes different preprocessing
+settings for the same media.
 
 This example requires matching vision backbone/mmproj files and an image:
 
@@ -144,7 +211,8 @@ For a frames-only feature request with an open handler and model:
 ```python
 clip = Path("/path/to/clip.mp4").read_bytes()
 with handler.tokenize_parts(
-    llm, ["Describe the motion: ", clip], allow_video=True, video_no_soundtrack=True,
+    llm, ["Describe the motion: ", clip], allow_video=True,
+    video_no_soundtrack=True, video_no_pixel_aspect=True,
 ) as request:
     chunks = request.encode()
 ```
@@ -186,7 +254,7 @@ from llama_cpp.llama_multimodal import GenericMTMDChatHandler
 handler = GenericMTMDChatHandler(
     chat_format=None,
     mmproj_path="/path/to/model/mmproj.gguf",
-    image_max_tokens=512,
+    image_max_tokens=-1,  # Use the projector default. Try 4096 for detailed Qwen-VL images.
 )
 llm = Llama(
     model_path="/path/to/model/backbone.gguf",
@@ -511,6 +579,57 @@ end-to-end request duration above includes preprocessing; sustained generation
 throughput measures a different phase. When done, use `llm.close()` (preferably
 in your application's `finally` block); it also closes the auto-created handler.
 
+## Multimodal decisions
+
+Use [`Llama.create_decision()`](../core/Llama.md#create_decision) with a
+decision GGUF and its matching projector. Pass base64 data URLs in `files`,
+`images` or `audio`. The model selects its own preprocessing settings.
+
+| Decision type | Media handling |
+| --- | --- |
+| `lfm3-d1` | Accepts images and video. Uses stored frame dimensions when available and skips the soundtrack. |
+| `lfm3-d1-omni` | Uses the same video settings. Also accepts separate audio and spoken instructions with windowed sinc resampling. |
+| `cloudflare-clef-omni` | Scores all questions in one pass. Images precede audio, preserving order within each kind. The prompt including media must fit in `n_ubatch`. Video is unsupported. |
+
+For a short MP4 with a dominant red or blue background, use a video-enabled
+MTMD build with FFmpeg and ffprobe. This example works with either LFM3-D1
+variant when the two GGUF paths match.
+
+```python
+import base64
+from pathlib import Path
+
+from llama_cpp import Llama
+
+clip = Path("/path/to/clip.mp4").read_bytes()
+video_url = "data:video/mp4;base64," + base64.b64encode(clip).decode("ascii")
+llm = Llama(
+    model_path="/path/to/model/d1-2B-Q8_0.gguf",
+    mmproj_path="/path/to/model/mmproj-d1-2B-BF16.gguf",
+    n_ctx=4096, n_batch=4096, n_ubatch=4096, n_gpu_layers=-1,
+    verbose=False, chat_handler_kwargs={"verbose": False},
+)
+try:
+    result = llm.create_decision(
+        state="Inspect the video.",
+        questions={"color": {
+            "type": "choice",
+            "instructions": "Which color fills the video?",
+            "criteria": {"red": "red", "blue": "blue"},
+        }},
+        files=[video_url],
+    )
+    answer = result["answers"]["color"]
+    print(answer["choice"], answer["probabilities"])
+finally:
+    llm.close()
+```
+
+LFM3-D1 also accepts a `video_url` part in a state message. To ask Omni
+about sound, supply the audio separately in `audio=[audio_url]`. Up to 16
+written questions share a prompt. Size the batch for the whole group including
+media. For other heads, see the [SystemOne examples](../../../examples/decision_examples/README.md).
+
 ## Embeddings and speech synthesis
 
 `MTMDEmbeddingHandler` uses the base tokenization/encoding interfaces and adds
@@ -532,8 +651,11 @@ For integrations that manage native handles directly, see
 `mtmd_helper_video_init_params.decoder` accepts a pointer to a
 `mtmd_helper_video_decoder`; NULL selects built-in ffmpeg. The decoder must
 provide `open`, `read_frame` and `close`; `start` and `read_audio` are optional.
-`mtmd_helper_video_stream_info` describes displayed dimensions (rotation and
-pixel aspect ratio applied), source fps, frame count and duration.
+In `open`, fill `mtmd_helper_video_stream_info` with the display `width` and
+`height` after rotation and pixel aspect correction, source fps, frame count
+and duration. Set `stored_width` and `stored_height` after rotation but before
+pixel aspect correction. Leave unknown values at zero. MTMD uses the display
+dimensions if either stored dimension is missing.
 
 Use the callback types in `mtmd_cpp.py`. Keep callbacks, `user_data` and decoder
 state alive until `mtmd_helper_video_free` finishes. `open` receives input bytes
@@ -615,6 +737,7 @@ def make_frame_decoder(frames, fps):
                 return None
             info[0] = mtmd.mtmd_helper_video_stream_info(
                 width, height, fps, len(frames), len(frames) / fps,
+                stored_width=width, stored_height=height,
             )
             with lock:
                 handle = next(handles)

@@ -727,9 +727,12 @@ print(response["choices"][0]["message"]["content"])
 `n_ctx=0` uses the context length stored in the model metadata. Model layer
 offloading and file loading default to `n_gpu_layers="auto"` and
 `load_mode=LLAMA_LOAD_MODE_AUTO`, allowing llama.cpp to select suitable behavior
-for the available hardware. Use `verbose=False` for
-quiet error-only native logging, or set `verbosity` from `0` to `5` for finer
-control; `verbosity` takes precedence when both are provided.
+for the available hardware.
+
+Use `verbose=False` for error-only native logging. An explicit `verbosity`
+level (`0` to `5`) takes precedence. [Native timing](docs/wiki/core/Llama.md#native-performance-timing)
+stays enabled by default (`no_perf=False`). Set `no_perf=True` to disable
+prefill, decode, and sampler timing while keeping token counts.
 
 `llm.n_ctx()` reports total native context capacity; `llm.n_ctx_seq()` reports
 the usable single-sequence window used by generation and multimodal checks.
@@ -815,59 +818,46 @@ examples, or continue below for advanced features.
 
 ## Continuing Assistant Responses (Prefill)
 
-`llama-cpp-python` supports native **Assistant Prefill** for seamless message continuation. You can now simply use the `assistant_prefill=True` parameter in the `create_chat_completion` function.
-
-With a compatible chat handler, this appends the final partial assistant message
-to the rendered conversation prompt. The continuation depends on the model and
-chat template.
+Use `assistant_prefill=True` to continue the final assistant message in text
+or multimodal (MTMD) chat. The default handlers append its text to the
+rendered history and return only the continuation. If your prefix already
+includes the assistant header, set `add_generation_prompt=False` on templates
+that support it.
 
 ```python
 from llama_cpp import Llama
 
 llm = Llama(model_path="path/to/model.gguf")
 
-# An interrupted/partial conversation
 messages = [
     {"role": "user", "content": "What are the first 5 planets in the solar system?"},
     {"role": "assistant", "content": "The first 5 planets in our solar system are:\n1. Mercury\n2."}
 ]
 
-# Seamlessly continue the generation
 response = llm.create_chat_completion(
-    messages=messages,
-    max_tokens=50,
-    assistant_prefill=True # <--- Enables seamless continuation
+    messages=messages, max_tokens=50, assistant_prefill=True
 )
-
-prefilled_text = messages[-1]["content"]
-# Append the generated continuation to the supplied assistant prefix.
-generated_text = response["choices"][0]["message"]["content"]
-
-print(prefilled_text + generated_text)
+print(messages[-1]["content"] + response["choices"][0]["message"]["content"])
 ```
 
 ---
 
 ## Dynamic LoRA Routing & Control Vectors (Multi-Tenant Serving)
 
-Historically, `llama-cpp-python` only supported "static loading" where a LoRA was permanently baked into the context during initialization. Switching personas required reloading the entire model or duplicating it in VRAM.
-
-`llama-cpp-python` now supports **Just-In-Time (JIT)** dynamic adapter routing. Instead of statically binding a single LoRA to a model during initialization (which locks the instance to a single task), you can now preload multiple adapters into VRAM and seamlessly apply them on-the-fly per request.
-
-Loaded adapters share the base model and can be selected for sequential requests.
-Adapter changes are not guaranteed to be zero-cost, and a `Llama` instance does
-not provide concurrent request isolation. Serialize requests on each instance
-and finish or close a stream before switching adapters.
+Set `active_loras` and `control_vector` per request in text and MTMD chat.
+The model re-evaluates the prompt for each request with adapters and when
+you switch back to the base model. Run requests sequentially on each
+`Llama` instance and finish or close the stream before switching adapters.
 
 ### Dynamic LoRA Example
 
 ```python
 from llama_cpp import Llama
 
-# 1. Load the pure base model once
+# 1. Load the base model once
 llm = Llama(model_path="path/to/llama-3-8b.gguf")
 
-# 2. Preload multiple LoRAs into VRAM
+# 2. Register the adapters without applying them
 llm.load_lora("python_coder", "path/to/python-coder-lora.gguf")
 llm.load_lora("translator", "path/to/spanish-translator-lora.gguf")
 
@@ -883,43 +873,46 @@ response_b = llm.create_chat_completion(
     active_loras=[{"name": "translator", "scale": 0.85}] # Apply at 85% strength
 )
 
-# 5. User C: General Query (Automatically wipes graph weights for a clean base model state)
+# 5. Omit active_loras to detach adapters and use the base model
 response_c = llm.create_chat_completion(
     messages=[{"role": "user", "content": "What is the capital of France?"}]
 )
 
-# 6. Cleanup (Optional: manually free VRAM for specific LoRAs)
+# 6. Optionally unload an adapter
 llm.unload_lora("python_coder")
 ```
 
 ### Control Vector Injection (Representation Engineering)
 
-In addition to LoRA, the API supports dynamic injection of **Control Vectors (CVec)**. This allows you to steer the model's behavior, emotion, or alignment by directly modifying the activation values at specific hidden layers, without needing `.gguf` weight files.
+Supply at least `llm.n_embd() * layer_end` floats, starting at layer 1.
+For example, to apply a precomputed vector `direction` at layer 15, pad
+the first 14 layers with zeros.
 
 ```python
+layer = 15
+assert len(direction) == llm.n_embd()
 response = llm.create_chat_completion(
     messages=[{"role": "user", "content": "Tell me a story about a futuristic city."}],
     control_vector={
-        "data": [...],         # A flattened 1D list of floats representing the vector
-        "layer_start": 15,     # Apply starting from this layer (inclusive)
-        "layer_end": 32        # Apply up to this layer (inclusive)
-    }
+        "data": [0.0] * ((layer - 1) * llm.n_embd()) + list(direction),
+        "layer_start": layer,
+        "layer_end": layer,
+    },
 )
 ```
-*Note(JamePeng): Ensure your `data` array length exactly matches `embedding_length * layer_end`. The C++ backend maps the buffer continuously starting from layer 1, so early skipped layers must be zero-padded in your array.*
 
 ---
 
 ## Sampling Configuration & Usage (LlamaSamplingParams)
 
-Configure sampling per request through `Llama.generate()`, `create_completion()`,
-or `__call__()`. Completion and chat methods use `temperature`; `generate()` and
-`sample()` use `temp`. The temperature default is `0.8` for text completion and
-token generation, and `0.2` for `create_chat_completion()`.
-`LlamaSamplingParams` is an internal configuration type,
-not an argument to the `Llama` constructor. See the
+Set sampling options per request. Use `temperature` with `create_completion()`
+and `llm(...)` (default `0.8`) or `create_chat_completion()` (default `0.2`).
+Use `temp` with `generate()` and `sample()` (default `0.8`).
+
+Built-in text and MTMD chat handlers forward `penalty_last_n`, `min_keep`,
+`dynatemp_range`, `dynatemp_exponent`, and `grammar_lazy`. See the
 [sampling reference](docs/wiki/core/Llama.md#sampling-parameters-and-precedence)
-for parameter mappings and mode precedence.
+for how these options map to the internal `LlamaSamplingParams` configuration.
 
 <details>
 <summary>Core sampling parameters</summary>
@@ -1011,7 +1004,8 @@ history lengths as zero; they do not resolve the Python `-1` context sentinel.
 <summary>Constraints and callbacks</summary>
 
 * **`logit_bias`** (`Dict[int, float]`, optional): Manually boost or penalize specific token IDs.
-* **`grammar`** (`LlamaGrammar`, optional): Force the model to generate text matching a specific BNF-like grammar (e.g., valid JSON).
+* **`grammar`** (`LlamaGrammar`, optional) constrains output to a grammar, such as valid JSON.
+* **`grammar_lazy`** (default `False`) delays enforcement until a trigger matches. Supply at least one token ID or regex trigger on the grammar.
 * **`logits_processor`** (`LogitsProcessorList`, optional): Custom Python callbacks to modify the logits tensor in-place before sampling.
 * **`stopping_criteria`** (`StoppingCriteriaList`, optional): Custom Python callbacks to halt generation based on the current sequence or scores.
 
@@ -1135,49 +1129,37 @@ print(response["choices"][0]["text"])
 
 ## Speculative Decoding
 
-[`llama-cpp-python`](https://github.com/JamePeng/llama-cpp-python) provides a stateful speculative-decoding path aligned with
-the `begin -> process -> draft -> accept` lifecycle used by `llama.cpp`.
-Configure it with `speculative=SpecConfig(...)`; the older `draft_model=` API is
-deprecated and is kept only for compatibility with stateless draft callbacks.
+Pass `speculative=SpecConfig(...)` to `Llama` to enable speculative decoding.
+For custom proposals, pass an initialized [`LlamaSpecEngine`](docs/wiki/modules/LlamaSpeculative.md#llamaspecengine).
 
-> **Version availability:** MTP speculative decoding is available starting with
-> `0.3.48`. DFlash, DFlash2, and DSpark speculative decoding are available
-> starting with `0.3.49`.
+> **Upgrading to 0.4.12** — The deprecated `LlamaDraftModel` class and
+> `Llama(draft_model=...)` callback were removed. See the
+> [migration guide](docs/wiki/modules/LlamaSpeculative.md#migrating-to-0412)
+> for prompt lookup, custom engines and the server CLI.
 
-The implemented engines support one sequence (`seq_id=0`). Choose a draft
-source based on the model and workload:
+The built-in engines support one sequence (`seq_id=0`). Choose a draft
+source based on the model and workload.
 
 | Mode | `SpeculativeType` | Draft source | MTMD chat support |
 |---|---|---|---|
 | MTP | `DRAFT_MTP` | Target NextN/MTP heads or a compatible external MTP GGUF | Image chat validated with Qwen3.5-9B-MTP and [Qwen4-35B-A3B](examples/vision_qwen4/README.md) |
 | DFlash family | `DRAFT_DFLASH` | Native loader selects the external DFlash, DFlash2, DSpark, or LiliCorr head | MTMD target-layer capture |
 | DFlash2 / LiliCorr | `DRAFT_DFLASH2` / `DRAFT_LILICORR` | Explicit selector/scorer head selection; must match the loaded sidecar | MTMD target-layer capture |
-| DSpark | `DRAFT_DSPARK` | External DFlash-family GGUF with Markov/confidence heads | Image chat validated with Inkling 2 Mini |
+| DSpark | `DRAFT_DSPARK` | External GGUF with a Markov head and optional confidence head | [Inkling 2 Mini image chat](docs/wiki/examples/vision/vision-inkling2.md) |
 | N-gram K | `NGRAM_MAP_K` | Previous matching positions in verified token history | Supports MTMD-prefilled prompts |
-| N-gram K4V | `NGRAM_MAP_K4V` | Up to four cached continuations per n-gram key | Supports MTMD-prefilled prompts |
+| N-gram K4V | `NGRAM_MAP_K4V` | Complete continuations from verified history, four per key by default | Supports MTMD-prefilled prompts |
 
 MTP consumes each decoded media batch through an MTMD callback. N-gram engines
 use the completed prefill and stop proposals before negative media ledger IDs.
-DFlash-family engines receive captured target-layer features from each decoded
-MTMD batch.
+DFlash-family engines use captured target features and skip multi-row media
+batches pinned to a single position.
 
 Eagle3, draft-simple, and the other n-gram variants appear in
 `SpeculativeType` for `llama.cpp` API compatibility but do not yet have Python
 engines.
 
-DFlash, DFlash2, DSpark, and LiliCorr share `LlamaDFlashDecoding`: target-layer features
-are passed through the fused draft decode path, with attention configuration
-selected from the sidecar metadata. All require `draft_model_path`. Generic
-`DRAFT_DFLASH` routes using `llama_model_dflash_variant()`; explicit types must
-match the loaded head. The engine's `resolved_type` reports the selected driver.
-The requested `draft_n_max` is clamped to the
-draft GGUF's trained block size; benchmark several values on the deployment
-hardware because a longer block is not always faster.
-
-For the full API and lifecycle reference, see
-[Llama Speculative Decoding](https://github.com/JamePeng/llama-cpp-python/blob/main/docs/wiki/modules/LlamaSpeculative.md).
-For a runnable selector-based workflow, see
-[DFlash2 Speculative Decoding](https://github.com/JamePeng/llama-cpp-python/blob/main/docs/wiki/examples/dflash2-speculative-decoding.md).
+See the [speculative decoding guide](docs/wiki/modules/LlamaSpeculative.md)
+for configuration fields, engine lifecycle and benchmark results.
 
 ### MTP speculative decoding
 
@@ -1213,11 +1195,11 @@ llm = Llama(
 
 #### External MTP model
 
-Set `draft_model_path` when the MTP tensors are stored in a separate compatible
-GGUF. Target and draft vocabularies and output embedding dimensions must match.
-For a `gemma4 + gemma4-assistant` pair, the engine automatically links the
-assistant to the target context and follows its shared-KV, same-position draft
-workflow. This tested assistant path is currently text-only.
+Set `draft_model_path` for an external MTP GGUF. The target and draft need
+compatible vocabularies and matching NextN state widths (`n_embd_nextn()`).
+This width can differ from `n_embd_out()`. A compatible
+[Gemma 4 Assistant](docs/wiki/modules/LlamaMultimodal.md#optional-gemma4-assistant-mtp)
+shares the target's KV cache and supports media prefill with a matching projector.
 
 ```python
 llm = Llama(
@@ -1240,9 +1222,8 @@ sampling settings, and whether MTP is built in or external can change the
 result. Run the included benchmark and choose the fastest stable value for the
 actual deployment environment.
 
-The verification batch contains `[id_last, draft...]`, so the maximum draft
-length must not exceed `n_batch - 1`. Longer drafts only help when their
-additional acceptance outweighs verification and rollback cost.
+The verification batch contains `[id_last, draft...]`. Python caps the
+proposal at `n_batch - 1` to leave room for the anchor.
 
 #### Qwen3.5 image chat with MTP
 
@@ -1291,11 +1272,10 @@ for PowerShell commands and recovery behavior.
 
 **Available since:** `0.3.49`
 
-DFlash, DFlash2, and DSpark require a compatible external draft GGUF. DFlash
-generates a non-causal mask block. DFlash2 adds a selector lattice whose
-candidate IDs are walked with predecessor-dependent transition scores. DSpark
-uses the same block path with additional Markov and acceptance-confidence
-heads.
+DFlash, DFlash2, DSpark and LiliCorr share `LlamaDFlashDecoding`.
+Set `draft_model_path` to a compatible external GGUF. `DRAFT_DFLASH`
+detects the variant automatically. Inspect `llm.speculative.resolved_type`
+after loading. An explicit variant requires a matching draft.
 
 ```python
 llm = Llama(
@@ -1304,31 +1284,30 @@ llm = Llama(
     n_batch=512,
     n_gpu_layers="all",
     speculative=SpecConfig(
-        spec_type=SpeculativeType.DRAFT_DFLASH,  # or DRAFT_DSPARK
-        # DFlash2 uses the same type and is detected from selector metadata.
+        spec_type=SpeculativeType.DRAFT_DFLASH,
         draft_model_path="path/to/dflash-dflash2-or-dspark.gguf",
         draft_n_max=7,
         draft_p_min=0.0,
         draft_n_gpu_layers="all",
-        # Used by DFlash v1/DSpark; remains inactive for DFlash2.
+        # Used by DFlash v1 and DSpark where supported.
         draft_backend_sampling=True,
     ),
 )
 ```
 
-The effective draft length is clamped to the block size recorded in the draft
-GGUF. For DFlash, `draft_p_min` filters draft-token probability. For DFlash2,
-it filters the selected transition probability within the selector row. For
-DSpark, it filters predicted acceptance confidence. Backend sampling is useful
-for DFlash v1 and DSpark with large vocabularies. DFlash2 reads its compact
-selector output directly, requests unmasked NextN rows, and does not activate
-the backend vocabulary sampler even when `draft_backend_sampling=True`.
+Most variants reserve one position for the anchor, so the proposal limit is
+`dflash.block_size - 1`. DSpark can propose the full block when sampling from
+the anchor. Keep `draft_p_min=0` for DSpark drafts without a confidence head.
+[DFlash2](docs/wiki/examples/dflash2-speculative-decoding.md) and LiliCorr
+use transition scores and skip backend vocabulary sampling. See the
+[variant table](docs/wiki/modules/LlamaSpeculative.md#variant-detection-and-execution)
+for threshold semantics.
 
 Testing covers compatible Qwen3.6 DFlash and Qwen3.8 DSpark pairs, plus
 `Qwen3.8-27B-Q5_K_M.gguf` with the compatible
 `Qwen3.8-27B-DFlash2-Q8_0.gguf` sidecar. The Qwen3.8 DFlash2 pair completed
-greedy baseline comparisons with matching output tokens. Other compatible GGUF
-pairs may work but have not yet been validated here.
+greedy baseline comparisons with matching output tokens. For a multimodal
+comparison, see [Inkling 2 Mini with DFlash2 and DSpark](docs/wiki/examples/vision/vision-inkling2.md).
 
 Treat `draft_n_max=7` as a benchmark starting point rather than a universal
 default. Compare several draft lengths with the supplied example and inspect
@@ -1353,7 +1332,6 @@ llm = Llama(
         spec_type=SpeculativeType.NGRAM_MAP_K,
         ngram_size_n=8,
         ngram_size_m=16,
-        ngram_min_hits=1,
     ),
 )
 
@@ -1367,7 +1345,10 @@ response = llm.create_chat_completion(
 )
 ```
 
-Use `SpeculativeType.NGRAM_MAP_K4V` to cache continuations directly:
+K follows the latest matching position. K4V stores complete continuations
+and checks `ngram_min_hits` against the total observations for a key.
+The most frequent continuation must occur at least twice as often as all
+alternatives combined. See the [K4V example](docs/wiki/modules/LlamaSpeculative.md#k4v-mode).
 
 ```python
 speculative = SpecConfig(
@@ -1384,7 +1365,11 @@ best values are workload-dependent. `N=8, M=16` is a conservative starting
 point; longer drafts such as `M=32` or `M=48` can be faster for highly
 repetitive output. Always benchmark against ordinary decoding.
 
-For hybrid or recurrent targets, n-gram rejection needs target checkpoints:
+The [server](docs/wiki/modules/LlamaSpeculative.md#server-configuration)
+uses `--draft_model ngram-map-k` with a three-token key and up to 10 proposed
+tokens by default. This CLI option is separate from the Python constructor.
+
+For hybrid or recurrent targets, keep `ctx_checkpoints > 0` for n-gram rollback.
 
 ```python
 llm = Llama(
@@ -1397,9 +1382,10 @@ llm = Llama(
 
 ### Runtime statistics
 
-With `verbose=True`, `Llama.generate` prints calls, acceptance, phase timings,
-checkpoint activity, rollbacks, TTFT, and sustained generation speed. The same
-values are available programmatically after a generation:
+Read [speculative statistics](docs/wiki/modules/LlamaSpeculative.md#runtime-statistics)
+after generation finishes or the stream closes. Python records acceptance,
+phase timings, and throughput even with `no_perf=True`. Use `verbose=True`
+to print a summary.
 
 ```python
 stats = llm.last_speculative_stats
@@ -1440,8 +1426,6 @@ python -m examples.benchmark.benchmark_speculative -h
   text requests do not reuse the ordinary cross-request prefix cache. Loading a
   `LlamaState` does not restore draft state; start a full-prompt request with
   `reset=True`. See the [state reuse guide](docs/wiki/features/caching.md).
-* `draft_model=` and `LlamaDraftModel` are legacy compatibility APIs. New code
-  should use `speculative=SpecConfig(...)`.
 * Close `Llama` explicitly in long-running applications to release an external
   draft model and its context deterministically.
 
@@ -1519,6 +1503,7 @@ and read them from the same `answers` object. Call `llm.close()` when finished.
 | GGUF decision type | Inputs and model-specific behavior |
 | --- | --- |
 | `laya`, `lev`, `kev`, `nimble`, `granite-switch`, `vllm-decision2` | Text or structured JSON state. |
+| `nvidia-nemotron-decision` | NVIDIA Nemotron 3.5 Decision 8B. Text or JSON state, including `None`. Each question runs in one bidirectional batch. [Input requirements](examples/decision_examples/README.md#nemotron-decision) |
 | `openjev`, `pplx-decider`, `vllm-d3`, `h2o-lightning`, `lfm2-d1` | Text and images. |
 | `clef` | Scores all questions in one pass. Media support depends on the projector and decoder. |
 | `cloudflare-clef-omni` | Text, images and audio. Images precede audio clips, with input order preserved within each kind. |
@@ -1546,6 +1531,18 @@ models. Depending on the model and its multimodal projector (`mmproj`), inputs
 can include images, audio, and video in addition to text. Video is implemented
 as timestamped image-frame sampling through the llama.cpp MTMD helper and
 therefore requires a vision-capable projector plus `ffmpeg` and `ffprobe`.
+
+**Image inputs since 0.4.11.** MTMD switched from `stb_image` to Wuffs for
+image metadata and RGB decoding. The default chat handler still uses Pillow
+to convert images to JPEG. For [direct MTMD input](docs/wiki/modules/LlamaMultimodal.md#image-inputs),
+use JPEG, PNG, GIF, BMP, TGA or binary PPM/PGM. Raw WebP requires a video decoder.
+
+**Image resolution.** `image_max_tokens=-1` uses the projector default.
+Qwen-VL models typically cap each image at 2,116 visual tokens and downscale
+larger images. For OCR or fine detail, try
+`chat_handler_kwargs={"image_max_tokens": 4096}` on supported models.
+Higher limits can increase memory use and encoding time. See the
+[Wiki for model limits and resizing examples](docs/wiki/modules/LlamaMultimodal.md#image-resolution-and-visual-tokens).
 
 For Qwen3.5 image chat with speculative decoding, see
 [MTP image chat](#qwen35-image-chat-with-mtp) for a runnable GPU example and an
@@ -1996,7 +1993,8 @@ def image_to_base64_data_uri(
     """
     Convert a local image file to a base64-encoded data URI with the correct MIME type.
 
-    Supports 20+ image formats (PNG, JPEG, WebP, AVIF, BMP, ICO, TIFF, etc.).
+    Supports MIME type detection for 20+ image formats (PNG, JPEG, WebP,
+    AVIF, BMP, ICO, TIFF, etc.) while preserving the original image format.
 
     Args:
         file_path: Path to the image file on disk.
@@ -2816,8 +2814,13 @@ python3 -m llama_cpp.server --hf_model_repo_id Qwen/Qwen2-0.5B-Instruct-GGUF --m
 
 ### Web Server Features
 
-The following links describe the upstream Python server. This fork retains the
-server as a deprecated component; newer Python features may not be exposed there.
+Both `/v1/completions` and `/v1/chat/completions` accept
+[`penalty_last_n`](docs/server.md#repetition-history) in the request body.
+The default window is 64 tokens. Use `0` to disable repetition, frequency,
+and presence penalties or `-1` for the full per-sequence context.
+
+The following guides describe the upstream server. This fork's deprecated
+server supports a subset of the Python API.
 
 - [Local Copilot replacement](https://llama-cpp-python.readthedocs.io/en/latest/server/#code-completion)
 - [Function Calling support](https://llama-cpp-python.readthedocs.io/en/latest/server/#function-calling)
