@@ -2,7 +2,7 @@
 title: llama.cpp ctypes Bindings
 module_name: llama_cpp.llama_cpp
 source_file: llama_cpp/llama_cpp.py
-last_updated: 2026-12-19
+last_updated: 2026-12-25
 version_target: "latest"
 ---
 
@@ -73,7 +73,9 @@ public `Llama` wrappers expose the same methods.
 
 | Native binding | Python method | Result |
 | --- | --- | --- |
-| `llama_model_n_layer(model)` | `n_layer()` | Total layer count. |
+| `llama_model_n_layer(model)` | `n_layer()` | Logical layer count excluding NextN prediction layers. |
+| `llama_model_n_layer_nextn(model)` | `n_layer_nextn()` | Number of NextN prediction layers. |
+| `llama_model_n_layer_offload(model)` | `n_layer_offload()` | Weight layer count for device placement (`uint32_t`). Requires the [staging extension](#optional-staging-extensions). |
 | `llama_model_n_layer_swa(model)` | `n_layer_swa()` | Number of layers using sliding-window attention. |
 | `llama_model_n_swa(model)` | `n_swa()` | Sliding-window size in tokens. |
 | `llama_model_n_embd_nextn(model)` | `n_embd_nextn()` | Floats per NextN/MTP state row. |
@@ -228,8 +230,9 @@ allow breaking changes and C++ types. Python binds model queries, quantization
 helpers, graph reservation, pooling spans and attention scopes. Assign entries
 with `llama_batch_ext_set_pool_span`, set a span's role with
 `llama_batch_ext_set_pool_span_type`, and read its output by ID with
-`llama_get_embeddings_pool_span`. Query `llama_n_spans_max(ctx)` for the
-context's span limit per microbatch. For packed questions, set each entry's
+`llama_get_embeddings_pool_span`. `LLAMA_MAX_POOL_SPANS` (64) is the pooling
+limit. Query `llama_n_spans_max(ctx)` for the active limit per microbatch,
+which can be higher for decision heads. For packed questions, set each entry's
 scope with `llama_batch_ext_set_attn_scope`.
 See the [batch submission rules](LlamaBatch.md#submission-and-outputs)
 for range and context restrictions.

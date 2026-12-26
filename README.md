@@ -94,7 +94,7 @@ Requirements:
       - Linux: gcc or clang
       - Windows: [`Visual Studio 2022 Build Tools`](https://download.visualstudio.microsoft.com/download/pr/6efb3484-905b-485c-8b5f-9d3a5f39e731/07908cd6d91e75b8ea4339d8f2cfa6e8d8bb4fd706af7b918ae391cd6fc2a066/vs_BuildTools.exe) or `MinGW`
       - MacOS: Xcode
-  - CMake 3.21+
+  - CMake 3.22.1+
   - Git
 
 To install the package, run:
@@ -400,28 +400,19 @@ https://github.com/JamePeng/llama-cpp-python/releases
 <details>
 <summary>Vulkan</summary>
 
-- For Windows User: Download and install the [`Vulkan SDK`](https://vulkan.lunarg.com/sdk/home#windows) with the default settings.
+The `+vulkan` wheel workflows target **Windows x64** and **Ubuntu 24.04 x64**
+for **Python 3.10–3.14**. Check [GitHub Releases](https://github.com/JamePeng/llama-cpp-python/releases)
+for a wheel matching your platform and Python version.
 
-- For Linux User:
-    * First, follow the official LunarG instructions for the installation and setup of the Vulkan SDK in the [Getting Started with the Linux Tarball Vulkan SDK](https://vulkan.lunarg.com/doc/sdk/latest/linux/getting_started.html) guide.
+Prebuilt wheels require a compatible GPU driver and a **Vulkan 1.2 or newer**
+loader. Windows graphics drivers typically install the loader (`vulkan-1.dll`).
+On Ubuntu, if the loader (`libvulkan.so.1`) is missing, install it with
+`sudo apt install libvulkan1`.
+The Vulkan SDK or system development packages are only needed for source builds.
+The Ubuntu build also uses the OpenMP runtime (`libgomp1`).
 
-    * After completing the first step, ensure that you have used the `source` command on the `setup_env.sh` file inside of the Vulkan SDK in your current terminal session. Otherwise, the build won't work. Additionally, if you close out of your terminal, you must perform this step again if you intend to perform a build. However, there are ways to make this persistent. Refer to the Vulkan SDK guide linked in the first step for more information about any of this.
-
-- For Mac User:
-    * Generally, follow LunarG's [Getting Started with the MacOS Vulkan SDK](https://vulkan.lunarg.com/doc/sdk/latest/mac/getting_started.html) guide for installation and setup of the Vulkan SDK. There are two options of Vulkan drivers on macOS, both of which implement translation layers to map Vulkan to Metal. They can be hot-swapped by setting the `VK_ICD_FILENAMES` environment variable to point to the respective ICD JSON file. Check the box for "KosmicKrisp" during the LunarG Vulkan SDK installation.
-
-    * Set environment variable for the LunarG Vulkan SDK after installation (and optionally add to your shell profile for persistence):
-        ```bash
-        source /path/to/vulkan-sdk/setup-env.sh
-        ```
-
-More Information see: https://github.com/ggml-org/llama.cpp/blob/master/docs/build.md#vulkan
-
-Then install with Vulkan support by set the `GGML_VULKAN=on` environment variable before installing:
-
-```bash
-CMAKE_ARGS="-DGGML_VULKAN=on" pip install "llama-cpp-python @ git+https://github.com/JamePeng/llama-cpp-python.git"
-```
+See the [Wiki Vulkan guide](docs/wiki/install.md#vulkan) for development
+dependencies, source builds, and steps to verify Vulkan offload.
 
 </details>
 

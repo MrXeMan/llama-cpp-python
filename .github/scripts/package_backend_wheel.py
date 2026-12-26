@@ -63,17 +63,19 @@ def native_manifest(seed_dir: Path, backend: str, version: str) -> dict:
         raise RuntimeError(f"Expected one native wheel in {seed_dir}, found {len(seeds)}")
     with ZipFile(seeds[0]) as wheel:
         names = wheel.namelist()
-        if not any(n.startswith("llama_cpp/lib/") and BACKENDS[backend] in n.lower()
-                   for n in names):
+        available_backends = sorted(
+            key for key, library in BACKENDS.items()
+            if any(n.startswith("llama_cpp/lib/") and library in n.lower() for n in names)
+        )
+        if backend not in available_backends:
             raise RuntimeError(f"Native wheel has no {backend} backend library")
+        if backend == "vulkan" and "rpc" not in available_backends:
+            raise RuntimeError("Native Vulkan wheel has no RPC backend library")
         wheel_info = next(n for n in names if n.endswith(".dist-info/WHEEL"))
         tags = Parser().parsestr(wheel.read(wheel_info).decode()).get_all("Tag", [])
     return {
         "backend": backend,
-        "available_backends": sorted(
-            key for key, library in BACKENDS.items()
-            if any(n.startswith("llama_cpp/lib/") and library in n.lower() for n in names)
-        ),
+        "available_backends": available_backends,
         "backend_version": version,
         "platform": sys.platform,
         "architecture": platform.machine().lower(),
@@ -82,7 +84,7 @@ def native_manifest(seed_dir: Path, backend: str, version: str) -> dict:
     }
 
 
-def verify_install() -> None:
+def verify_install(backend: str = "") -> None:
     wheels = list(Path("dist").glob("*.whl"))
     if len(wheels) != 1:
         raise RuntimeError("Expected one backend wheel to install")
@@ -107,11 +109,40 @@ print("Loaded from:", llama_cpp.__file__, flush=True)
 assert llama_cpp.__version__ == sys.argv[1]
 assert importlib.metadata.version("llama_cpp_python") == sys.argv[1]
 print("Native system info:", llama_cpp.llama_print_system_info().decode(), flush=True)
+
+if sys.argv[2] == "vulkan":
+    import ctypes
+    import os
+    from pathlib import Path
+    from llama_cpp import _ggml
+
+    lib_dir = Path(llama_cpp.__file__).resolve().parent / "lib"
+    if sys.platform == "win32":
+        # Hosted Windows runners can resolve the DLL without a Vulkan device.
+        library = ctypes.CDLL(str(lib_dir / "ggml-vulkan.dll"))
+        if not hasattr(library, "ggml_backend_init"):
+            raise RuntimeError("Vulkan DLL is missing its ggml_backend_init export")
+        print("Vulkan DLL and its dependencies loaded", flush=True)
+        if not _ggml.ggml_backend_load(os.fsencode(lib_dir / "ggml-rpc.dll")):
+            raise RuntimeError("The installed wheel could not load the RPC backend DLL")
+    else:
+        _ggml.ggml_backend_load_all_from_path(os.fsencode(lib_dir))
+        registry = _ggml.ggml_backend_reg_by_name(b"Vulkan")
+        if not registry:
+            raise RuntimeError("The installed wheel did not register the Vulkan backend")
+        count = _ggml.ggml_backend_reg_dev_count(registry)
+        if not count:
+            raise RuntimeError("The Vulkan backend did not enumerate a device")
+        print(f"Registered Vulkan backend with {count} device(s)", flush=True)
+
+    if not _ggml.ggml_backend_reg_by_name(b"RPC"):
+        raise RuntimeError("The installed Vulkan wheel did not register the RPC backend")
+    print("Registered RPC backend", flush=True)
 """
     # Isolated Python excludes the checkout and PYTHONPATH from module lookup.
     with tempfile.TemporaryDirectory(prefix="llama-wheel-check-") as directory:
         subprocess.run(
-            [sys.executable, "-I", "-c", code, expected_version],
+            [sys.executable, "-I", "-c", code, expected_version, backend],
             cwd=directory,
             check=True,
         )
@@ -215,7 +246,7 @@ if __name__ == "__main__":
     parser.add_argument("--backend-version", default="")
     args = parser.parse_args()
     if args.verify:
-        verify_install()
+        verify_install(args.backend or "")
     elif args.version:
         source = Path("llama_cpp/__init__.py").read_text()
         print("version=" + re.search(r'^__version__ = "([^"]+)"$', source, re.MULTILINE)[1])

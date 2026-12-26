@@ -165,9 +165,13 @@ def test_native_context_parameter_layouts():
                 assert actual_type is expected_type, (name, field)
             assert (ctypes.sizeof(actual_type), ctypes.alignment(actual_type)) == (ctypes.sizeof(expected_type), ctypes.alignment(expected_type)), (name, field)
 
+    limit = re.search(r"^#define\s+LLAMA_MAX_POOL_SPANS\s+(\d+)\b", sources["src/llama-ext.h"], re.M)
+    assert limit and llama_cpp.LLAMA_MAX_POOL_SPANS == int(limit[1])
 
-def test_moe_cache_cpu_share_validation_and_restore(monkeypatch):
+
+def test_context_cache_options_validation_and_restore(monkeypatch, tmp_path):
     lib, cls = internals.llama_cpp, llama_cpp.Llama
+    assert lib.llama_context_default_params().kv_offload_dir is None
     monkeypatch.setattr(cls, "_Llama__backend_initialized", True)
     defaults = Mock(side_effect=lib.llama_context_params)
     monkeypatch.setattr(lib, "llama_context_default_params", defaults)
@@ -178,26 +182,40 @@ def test_moe_cache_cpu_share_validation_and_restore(monkeypatch):
         with closing(object.__new__(cls)) as model:
             with pytest.raises(ValueError, match="moe_cache_cpu_share"):
                 model.__init__(MODEL, moe_cache_cpu_share=share, verbose=False)
+    monkeypatch.setattr(sys, "platform", "win32")
+    for directory, error in ((tmp_path, "Linux and macOS"), ("bad\0path", "NUL")):
+        with pytest.raises(ValueError, match=f"kv_offload_dir.*{error}"):
+            cls(MODEL, kv_offload_dir=directory, verbose=False)
     defaults.assert_not_called()
     load.assert_not_called()
 
-    for share in (0.0, 0.5, 1.0):
+    # Use a non-ASCII directory to verify filesystem encoding and restoration from saved state.
+    path = tmp_path / "kv-缓存"
+    path.mkdir()
+    for platform, share, directory in (("win32", 0.0, ""), ("linux", 0.5, path), ("darwin", 1.0, str(path))):
+        monkeypatch.setattr(sys, "platform", platform)
+        encoded = os.fsencode(directory) if directory else None
         with closing(object.__new__(cls)) as model:
             with pytest.raises(RuntimeError, match="model load boundary"):
-                model.__init__(MODEL, moe_cache_size=1024, moe_cache_cpu_share=share, verbose=False)
+                model.__init__(MODEL, moe_cache_size=1024, moe_cache_cpu_share=share,
+                               kv_offload_dir=directory, verbose=False)
             assert model.context_params.moe_cache_cpu_share == pytest.approx(share)
+            assert model.context_params.kv_offload_dir == encoded
             model.chat_format = model.chat_handler = model.speculative_config = None
             state = model.__getstate__()
         assert state["moe_cache_cpu_share"] == pytest.approx(share)
+        assert state["kv_offload_dir"] == (str(directory) if directory else None)
 
         legacy = state.copy()
         del legacy["moe_cache_cpu_share"]
-        for settings, expected in ((state, share), (legacy, 0.0)):
+        del legacy["kv_offload_dir"]
+        for settings, expected, kv_dir in ((state, share, encoded), (legacy, 0.0, None)):
             with closing(object.__new__(cls)) as restored:
                 with pytest.raises(RuntimeError, match="model load boundary"):
                     restored.__setstate__(settings)
                 assert restored.context_params.moe_cache_cpu_share == pytest.approx(expected)
                 assert restored.context_params.moe_cache_size == 1024
+                assert restored.context_params.kv_offload_dir == kv_dir
 
 
 @pytest.mark.parametrize("failing_query", ["model_desc", "model_size"])
@@ -288,8 +306,10 @@ def test_model_load_mode_and_context_queries():
     with closing(llama_cpp.Llama(MODEL, vocab_only=True, n_ctx=64, no_alloc=True, verbose=False)) as model:
         state = model.__getstate__()
         assert state["no_alloc"] and state["load_mode"] == mode.LLAMA_LOAD_MODE_NONE
-        assert model.n_layer_swa() == model._model.n_layer_swa() == llama_cpp.llama_model_n_layer_swa(model.model)
-        assert model.n_embd_nextn() == model._model.n_embd_nextn() == llama_cpp.llama_model_n_embd_nextn(model.model)
+        assert llama_cpp.llama_model_n_layer_offload.restype is ctypes.c_uint32
+        for name in ("n_layer", "n_layer_nextn", "n_layer_offload", "n_layer_swa", "n_embd_nextn"):
+            native = getattr(llama_cpp, f"llama_model_{name}")(model.model)
+            assert getattr(model, name)() == getattr(model._model, name)() == native, name
         assert model.uses_kv_rows() is model._ctx.uses_kv_rows() is llama_cpp.llama_uses_kv_rows(model.ctx)
         assert model.n_spans_max() == model._ctx.n_spans_max() == llama_cpp.llama_n_spans_max(model.ctx) > 0
         assert model.state_seq_compat_id() == model._ctx.state_seq_compat_id() == llama_cpp.llama_state_seq_compat_id(model.ctx)
@@ -300,6 +320,8 @@ def test_model_load_mode_and_context_queries():
         assert llama_cpp.llama_model_moe_cache_borrow_n_tokens(model.model, dev) == 0
         assert llama_cpp.llama_get_moe_cache_borrow_size(model.ctx, dev) == 0
         assert isinstance(llama_cpp.llama_get_compute_shareable(model.ctx), bool)
+    with pytest.raises(RuntimeError, match="closed model"):
+        model.n_layer_offload()
     with closing(llama_cpp.Llama(**dict(state, no_alloc=False, load_mode=mode.LLAMA_LOAD_MODE_MMAP))) as model:
         assert model.model_params.load_mode == mode.LLAMA_LOAD_MODE_MMAP
 
@@ -1779,6 +1801,86 @@ def test_llama_cpp_tokenization(vocabulary_model):
     output = ctypes.create_string_buffer(b"#" * (len(piece) + 3))
     assert lib.llama_token_to_piece(vocab, token, output, len(piece), 0, False) == len(piece)
     assert output.raw[:len(piece)] == piece and output.raw[len(piece):] == b"###\0"
+
+
+@pytest.mark.parametrize("logprobs", [None, 2])
+def test_streamed_completion_matches_token_prefixes(vocabulary_model, monkeypatch, logprobs):
+    """Replay real SentencePiece tokens, including split UTF-8 and stop sequences."""
+    llm = vocabulary_model
+    prompt = [llm.token_bos()]
+    text = "Hello  world!\n中文 日本語 한국어 🙂 END HERE"
+    ids = llm.tokenize(text.encode(), add_bos=False)
+    if logprobs is not None:
+        scores = np.zeros((len(ids), llm.n_vocab()), dtype=np.single)
+        scores[np.arange(len(ids)), ids] = np.arange(len(ids)) + 1
+        monkeypatch.setattr(llm, "_logits_all", True)
+        monkeypatch.setattr(llm, "scores", scores)
+        monkeypatch.setattr(llm, "n_tokens", len(ids))
+    decode = Mock(wraps=llm._model.detokenize)
+    monkeypatch.setattr(llm._model, "detokenize", decode)
+    monkeypatch.setattr(llm, "generate", lambda *a, **kw: iter(ids + [llm.token_eos()]))
+    for stop in ([], [" END HERE"], ["orld"], [" END HERE!"], ["日本語", "日本"]):
+        options = dict(stop=stop, logprobs=logprobs, max_tokens=100)
+        full = llm.create_completion(prompt, **options)["choices"][0]
+        decode.reset_mock()
+        chunks = [r["choices"][0] for r in llm.create_completion(prompt, stream=True, **options)]
+        expected = text.split(stop[0])[0] if stop else text
+        assert "".join(c["text"] for c in chunks) == full["text"] == expected
+        assert [c["finish_reason"] for c in chunks if c["finish_reason"]] == ["stop"]
+        if logprobs is None:
+            assert decode.call_count == 1
+            continue
+        for key, values in full["logprobs"].items():
+            assert [v for c in chunks[:-1] for v in c["logprobs"][key]] == values
+        offset = len(prompt)
+        for c in chunks[:-1]:
+            info = c["logprobs"]
+            assert "".join(info["tokens"]) == c["text"]
+            for i, piece in enumerate(info["tokens"]):
+                assert info["text_offset"][i] == offset
+                assert info["top_logprobs"][i][piece] == info["token_logprobs"][i]
+                offset += len(piece)
+        if not stop:
+            actual = full["logprobs"]["token_logprobs"]
+            np.testing.assert_allclose(actual, llm.logits_to_logprobs(scores)[np.arange(len(ids)), ids])
+
+
+def test_stream_custom_tokenizer_and_interrupts(vocabulary_model, monkeypatch):
+    """Keep custom prefix decoding, cleanup and pending bytes local to one request."""
+    llm = vocabulary_model
+    prompt = [llm.token_bos()]
+    parts = [b"Hello ", b", ", b"world", b" END", b" HERE"]
+    closed = []
+
+    def decode(tokens, prev_tokens, special):
+        assert prev_tokens == prompt and not special
+        return b"".join(parts[t - 10] for t in tokens).replace(b" ,", b",")
+
+    def generate(*args, **kwargs):
+        try:
+            yield from range(10, 15)
+        finally:
+            closed.append(True)
+
+    monkeypatch.setattr(llm, "tokenizer_", SimpleNamespace(detokenize=decode))
+    monkeypatch.setattr(llm._model, "token_to_piece", Mock(side_effect=AssertionError))
+    monkeypatch.setattr(llm, "generate", generate)
+    monkeypatch.setattr(llm, "n_tokens", 1)
+    monkeypatch.setattr(llm, "reset", Mock())
+    for action in ("abort", "abort-close", "close", "retry"):
+        stream = llm.create_completion(prompt, stream=True, stop=[" END HERE"])
+        assert next(stream)["choices"][0]["text"] == "Hello"
+        if action.startswith("abort"):
+            llm.abort()
+        if action.endswith("close"):
+            stream.close()
+        elif action == "abort":
+            chunks = [c["choices"][0] for c in stream]
+            assert chunks[-1]["finish_reason"] == "abort"
+            assert "".join(c["text"] for c in chunks) == " "
+        else:
+            assert "".join(c["choices"][0]["text"] for c in stream) == ", world"
+    assert len(closed) == 4 and llm.reset.call_count == 2
 
 
 def test_tokenization_overflow_does_not_allocate_retry_buffer(monkeypatch):
