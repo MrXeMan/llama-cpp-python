@@ -1851,6 +1851,358 @@ def _parse_gemma4_native_tool_calls(
     return (remainder or None), tool_calls
 
 
+_GEMMA4_TOOL_START = "<|tool_call>"
+_GEMMA4_TOOL_END = "<tool_call|>"
+
+_GEMMA4_THOUGHT_START = "<|channel>thought"
+_GEMMA4_THOUGHT_END = "<channel|>"
+
+
+class Gemma4StreamParser:
+    def __init__(self):
+        self.buffer = ""
+        self.in_tool_call = False
+        self.pending_thought = None
+
+    def feed(self, text: str, final: bool = False):
+        """
+        Yields:
+            ("content", str)
+            ("tool_call", Dict[str, Any])
+        """
+        self.buffer += text
+
+        while True:
+            # --------------------------------------------------------------
+            # Currently inside a native tool call.
+            # --------------------------------------------------------------
+            if self.in_tool_call:
+                end = self.buffer.find(_GEMMA4_TOOL_END)
+
+                if end < 0:
+                    if final:
+                        # Incomplete tool call: preserve it as ordinary text.
+                        yield (
+                            "content",
+                            _GEMMA4_TOOL_START + self.buffer
+                        )
+                        self.buffer = ""
+                        self.in_tool_call = False
+
+                    break
+
+                native_call = (
+                    _GEMMA4_TOOL_START
+                    + self.buffer[:end]
+                    + _GEMMA4_TOOL_END
+                )
+
+                self.buffer = self.buffer[
+                    end + len(_GEMMA4_TOOL_END):
+                ]
+
+                self.in_tool_call = False
+
+                _, calls = _parse_gemma4_native_tool_calls(native_call)
+
+                if calls:
+                    for call in calls:
+                        yield "tool_call", call
+                else:
+                    # Malformed native call: don't silently discard it.
+                    yield "content", native_call
+
+                continue
+
+            # --------------------------------------------------------------
+            # A thinking block was found before a possible tool call.
+            #
+            # Hold it until we know whether a tool call follows immediately.
+            # This prevents exposing the thought block before a tool call.
+            # --------------------------------------------------------------
+            if self.pending_thought is not None:
+                start = self.buffer.find(_GEMMA4_TOOL_START)
+
+                if start >= 0:
+                    prefix = self.buffer[:start]
+
+                    if not prefix.strip():
+                        if prefix:
+                            yield ("content", prefix)
+
+                        self.buffer = self.buffer[start:]
+                        self.pending_thought = None
+                        continue
+
+                    yield (
+                        "content",
+                        self.pending_thought + prefix
+                    )
+
+                    self.pending_thought = None
+                    self.buffer = self.buffer[start:]
+                    continue
+
+                stripped = self.buffer.lstrip()
+
+                # The next characters could still be the beginning
+                # of the tool-call marker.
+                if (
+                    not final
+                    and (
+                        not stripped
+                        or _GEMMA4_TOOL_START.startswith(stripped)
+                    )
+                ):
+                    break
+
+                if self.buffer:
+                    yield (
+                        "content",
+                        self.pending_thought + self.buffer
+                    )
+
+                    self.pending_thought = None
+                    self.buffer = ""
+                elif final:
+                    yield "content", self.pending_thought
+                    self.pending_thought = None
+
+                break
+
+            # --------------------------------------------------------------
+            # Find the next structural marker.
+            # --------------------------------------------------------------
+            start = self.buffer.find(_GEMMA4_TOOL_START)
+            thought = self.buffer.find(_GEMMA4_THOUGHT_START)
+
+            if thought >= 0 and (start < 0 or thought < start):
+                prefix = self.buffer[:thought]
+
+                if prefix:
+                    yield "content", prefix
+
+                end = self.buffer.find(
+                    _GEMMA4_THOUGHT_END,
+                    thought + len(_GEMMA4_THOUGHT_START)
+                )
+
+                if end < 0:
+                    if final:
+                        yield "content", self.buffer[thought:]
+                        self.buffer = ""
+                    else:
+                        self.buffer = self.buffer[thought:]
+
+                    break
+
+                end += len(_GEMMA4_THOUGHT_END)
+
+                self.pending_thought = self.buffer[thought:end]
+                self.buffer = self.buffer[end:]
+
+                continue
+
+            # --------------------------------------------------------------
+            # Native tool-call marker found.
+            # --------------------------------------------------------------
+            if start >= 0:
+                prefix = self.buffer[:start]
+
+                if prefix:
+                    yield "content", prefix
+
+                self.buffer = self.buffer[
+                    start + len(_GEMMA4_TOOL_START):
+                ]
+
+                self.in_tool_call = True
+                continue
+
+            # --------------------------------------------------------------
+            # No complete marker found.
+            #
+            # Retain enough characters to recognize a marker split
+            # across the next incoming chunk.
+            # --------------------------------------------------------------
+            if final:
+                if self.buffer:
+                    yield "content", self.buffer
+
+                self.buffer = ""
+                break
+
+            keep = max(
+                len(_GEMMA4_TOOL_START),
+                len(_GEMMA4_THOUGHT_START)
+            ) - 1
+
+            safe_length = max(0, len(self.buffer) - keep)
+
+            if safe_length:
+                yield "content", self.buffer[:safe_length]
+                self.buffer = self.buffer[safe_length:]
+
+            break
+
+
+def _gemma4_convert_stream(
+    chunks: Iterator[llama_types.CreateCompletionStreamResponse],
+) -> Iterator[llama_types.CreateChatCompletionStreamResponse]:
+
+    def generate():
+        parser = Gemma4StreamParser()
+
+        first_chunk = True
+        saw_tool_calls = False
+        tool_index = 0
+
+        last_raw = None
+        terminal_sent = False
+
+        def make_chunk(raw, choice, delta, finish_reason=None):
+            raw_logprobs = choice.get("logprobs")
+
+            return {
+                "id": "chat" + raw["id"],
+                "object": "chat.completion.chunk",
+                "created": raw["created"],
+                "model": raw["model"],
+                "choices": [
+                    {
+                        "index": choice["index"],
+                        "delta": delta,
+                        "logprobs": (
+                            _convert_text_completion_logprobs_to_chat(
+                                raw_logprobs
+                            )
+                            if raw_logprobs is not None
+                            else None
+                        ),
+                        "finish_reason": finish_reason,
+                    }
+                ],
+            }
+
+        def emit_events(raw, choice, events):
+            nonlocal first_chunk
+            nonlocal saw_tool_calls
+            nonlocal tool_index
+
+            for event_type, value in events:
+                delta = {}
+
+                if first_chunk:
+                    delta["role"] = "assistant"
+                    first_chunk = False
+
+                if event_type == "content":
+                    if not value:
+                        continue
+
+                    delta["content"] = value
+
+                elif event_type == "tool_call":
+                    saw_tool_calls = True
+
+                    delta["tool_calls"] = [
+                        {
+                            "index": tool_index,
+                            "id": value["id"],
+                            "type": "function",
+                            "function": {
+                                "name": value["function"]["name"],
+                                "arguments": value["function"]["arguments"],
+                            },
+                        }
+                    ]
+
+                    tool_index += 1
+
+                yield make_chunk(raw, choice, delta)
+
+        for raw in chunks:
+            last_raw = raw
+
+            # Handle optional usage-only chunks.
+            if not raw.get("choices"):
+                yield {
+                    "id": "chat" + raw["id"],
+                    "object": "chat.completion.chunk",
+                    "created": raw["created"],
+                    "model": raw["model"],
+                    "choices": [],
+                    "usage": raw.get("usage"),
+                }
+                continue
+
+            choice = raw["choices"][0]
+
+            # Process newly generated text.
+            yield from emit_events(
+                raw,
+                choice,
+                parser.feed(choice.get("text", ""))
+            )
+
+            # The model finished generating.
+            finish_reason = choice.get("finish_reason")
+
+            if finish_reason is not None:
+                # Flush any remaining buffered text/tool call.
+                yield from emit_events(
+                    raw,
+                    choice,
+                    parser.feed("", final=True)
+                )
+
+                delta = {}
+
+                if first_chunk:
+                    delta["role"] = "assistant"
+                    first_chunk = False
+
+                yield make_chunk(
+                    raw,
+                    choice,
+                    delta,
+                    finish_reason=(
+                        "tool_calls"
+                        if saw_tool_calls
+                        else finish_reason
+                    ),
+                )
+
+                terminal_sent = True
+                break
+
+        # Safety net in case the underlying stream ends without
+        # providing a finish_reason.
+        if not terminal_sent and last_raw is not None:
+            choice = last_raw["choices"][0]
+
+            yield from emit_events(
+                last_raw,
+                choice,
+                parser.feed("", final=True)
+            )
+
+            if saw_tool_calls:
+                delta = {}
+
+                if first_chunk:
+                    delta["role"] = "assistant"
+
+                yield make_chunk(
+                    last_raw,
+                    choice,
+                    delta,
+                    finish_reason="tool_calls",
+                )
+
+    return generate()
+
+
 @register_chat_completion_handler("gemma4")
 def gemma4_chat_completion(
     llama: llama_core.Llama,
