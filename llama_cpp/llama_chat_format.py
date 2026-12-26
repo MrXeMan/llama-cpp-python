@@ -2287,7 +2287,7 @@ def gemma4_chat_completion(
         )
 
     if response_format is not None and response_format.get("type") == "json_object":
-        grammar = _grammar_for_response_format(response_format, verbose=llama.verbose)
+        grammar = _grammar_for_response_format(response_format)
 
     completion_or_chunks = llama.create_completion(
         prompt=prompt,
