@@ -2315,7 +2315,7 @@ def gemma4_chat_completion(
     )
 
     if stream:
-        return _convert_completion_to_chat(completion_or_chunks, stream=True)
+        return _gemma4_convert_stream(completion_or_chunks)
 
     completion = cast(llama_types.CreateCompletionResponse, completion_or_chunks)
     text = completion["choices"][0]["text"]
